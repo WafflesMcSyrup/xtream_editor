@@ -4,6 +4,7 @@ Run:  python tests/test_server.py
 import gzip
 import json
 import os
+os.environ.setdefault("PYTHONUNBUFFERED", "1")   # child programs print straight away, so killing them loses nothing
 import subprocess
 import sys
 import tempfile
@@ -259,20 +260,27 @@ try:
     from core.xtream_server import EpgKeeper
     check(srv.keeper._due(srv.snap, False), "replacing the local guide file makes the server rebuild the guide")
 
-    # --- failed guide downloads: retry in 30 min, then 2 h, then wait for the normal cycle
+    # --- failed guide downloads: retry in 5, 15, 30 min, then 2 h, then wait for the normal cycle
     logs = []
     class _Own:                                   # minimal stand-in for the server
         ua = "t"
         def log(self, m): logs.append(m)
     k = EpgKeeper(_Own(), 12)
     t0 = time.time()
+    k.failed_labels = ["epg.lat"]
     k._after_attempt(1)
-    check(k.retries == 1 and 1790 < k.retry_at - t0 < 1810 and "30 minutes" in logs[-1], "first failure: retry in 30 minutes")
+    check("'epg.lat'" in logs[-1], "the retry message names the source that failed")
+    k.retries, k.retry_at, k.hold_until = 0, None, 0.0
+    k.failed_labels, k.last_error = [], "16:05 the new guide had only 10 channels (was 900); kept the previous one"
     k._after_attempt(1)
-    check(k.retries == 2 and 7190 < k.retry_at - t0 < 7210 and "2 hours" in logs[-1], "second failure: retry in 2 hours")
+    check("only 10 channels" in logs[-1] and "couldn't download" not in logs[-1], "a rejected guide says why, not 'source(s)'")
+    k.retries, k.retry_at, k.hold_until, k.last_error = 0, None, 0.0, ""
+    for n, (secs, word) in enumerate([(300, "5 minutes"), (900, "15 minutes"), (1800, "30 minutes"), (7200, "2 hours")], 1):
+        k._after_attempt(1)
+        check(k.retries == n and secs - 10 < k.retry_at - t0 < secs + 10 and word in logs[-1], f"failure {n}: retry in {word}")
     k._after_attempt(1)
     check(k.retry_at is None and k.retries == 0 and k.hold_until - t0 > 12 * 3600 - 10 and "giving up" in logs[-1],
-          "third failure: stop and wait for the regular refresh")
+          "last failure: stop and wait for the regular refresh")
     k._after_attempt(1)
     check(k.retries == 1, "a new cycle starts the retry ladder again")
     k._after_attempt(0)
@@ -290,6 +298,97 @@ try:
     lines = m.text.splitlines()
     check(lines[0] == "#EXTM3U" and sum(l.startswith("#EXTINF") for l in lines) == (LIVE - 1) + VOD, "get.php playlist (live+movies)")
     check(f"http://127.0.0.1:{LOCAL}/live/u1/p1/{live[0].id}.ts" in lines, "playlist URLs point at the local server")
+
+    # --- launcher status / guide rebuild (this PC only), and shared guide copies
+    ad = requests.get(f"http://127.0.0.1:{LOCAL}/_admin/status").json()
+    check("guide" in ad and ad["live"] > 0 and "p1" not in json.dumps(ad), "admin status: guide state and counts, no password")
+    check(requests.get(f"http://127.0.0.1:{LOCAL}/_admin/rebuild-guide").json().get("ok") is True, "admin: rebuild guide on request")
+    from core import epg as _epg
+    check(_epg.cache_path("http://p.test/xmltv.php?username=a&password=b") != _epg.cache_path("http://p.test/xmltv.php?username=c&password=d"),
+          "each login keeps its own saved guide (a smaller account must not replace the full one)")
+    check(_epg.cache_path("http://p.test/other.xml") != _epg.cache_path("http://p.test/xmltv.php?username=a&password=b"),
+          "other guide addresses keep their own saved copy")
+
+    # --- the other login's guide fills in channels this login's guide lacks
+    from core.xtream_server import Snapshot as _Snapshot
+    both = Library()
+    both.connection = {"server": "http://p.test", "username": "main", "password": "m1"}
+    both.connection2 = {"server": "http://p.test", "username": "second", "password": "s2"}
+    both.use_provider_epg = True
+    urls = [u for _, u in _Snapshot(both).epg_sources()]
+    check(len(urls) == 2 and "username=main" in urls[0] and "username=second" in urls[1],
+          "the main server reads its own login's guide first, then the other login's")
+    only = Library()
+    only.connection = {"server": "http://p.test", "username": "main", "password": "m1"}
+    only.use_provider_epg = True
+    check(len(_Snapshot(only).epg_sources()) == 1, "a project with one login reads one guide")
+
+    # --- a busy guide file (Windows) is retried, then the guide is saved under a new name
+    from pathlib import Path as _Path
+    from core.xtream_server import EpgKeeper as _Keeper
+    import core.xtream_server as _xs
+
+    class _Owner:
+        def __init__(self, folder):
+            self.epg_file = _Path(folder) / "epg-9.xml.gz"
+            self.lines = []
+        def log(self, line):
+            self.lines.append(line)
+
+    folder = tempfile.mkdtemp()
+    owner = _Owner(folder)
+    owner.epg_file.write_bytes(b"old")
+    keeper = _Keeper(owner, 12)
+    new1 = _Path(folder) / "n1.tmp"
+    new1.write_bytes(b"new1")
+    real_replace, calls = os.replace, {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise PermissionError(32, "The process cannot access the file because it is being used by another process")
+        return real_replace(src, dst)
+    _xs.os.replace = flaky
+    try:
+        keeper._publish(str(new1))
+    finally:
+        _xs.os.replace = real_replace
+    check(owner.epg_file.read_bytes() == b"new1" and owner.epg_file.name == "epg-9.xml.gz", "a busy guide file is retried and then replaced")
+    new2 = _Path(folder) / "n2.tmp"
+    new2.write_bytes(b"new2")
+
+    def always_busy(src, dst):
+        if str(dst).endswith("epg-9.xml.gz"):
+            raise PermissionError(32, "in use")
+        return real_replace(src, dst)
+    _xs.os.replace = always_busy
+    _real_wait = keeper.stop_evt.wait
+    keeper.stop_evt.wait = lambda t=None: False
+    try:
+        keeper._publish(str(new2))
+    finally:
+        _xs.os.replace = real_replace
+        keeper.stop_evt.wait = _real_wait
+    check(owner.epg_file.name.startswith("epg-9-v") and owner.epg_file.read_bytes() == b"new2",
+          "a guide file that stays busy is saved under a new name and served from there")
+
+    # --- a connection that isn't HTTP at all (a browser trying https on this port) leaves no traceback
+    import socket as _socket
+    junk = _socket.create_connection(("127.0.0.1", LOCAL), timeout=5)
+    junk.sendall(b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03 not http at all\r\n\r\n")
+    junk.close()
+    time.sleep(0.5)
+    check(requests.get(f"http://127.0.0.1:{LOCAL}/_admin/status").json().get("guide") is not None, "the server still answers after a junk connection")
+    from core.xtream_server import _HTTPD as _H
+    quiet = _H.__new__(_H)
+    import io as _io, contextlib as _cl
+    err = _io.StringIO()
+    with _cl.redirect_stderr(err):
+        try:
+            raise ValueError("not http")
+        except ValueError:
+            quiet.handle_error(None, ("127.0.0.1", 1))
+    check(err.getvalue() == "", "a request that isn't HTTP is dropped without a traceback")
 
     # --- log masks the password
     check(srv.lines and not any("p1" == w for l in srv.lines for w in l.replace("/", " ").split()), "request log doesn't show passwords")
@@ -460,6 +559,12 @@ try:
     from core.xtream_server import Snapshot as _Snap
     check(_Snap(back, account=2).conn["username"] == "second" and _Snap(back).conn["username"] == c2["username"],
           "a server on account 2 streams with the second login")
+    l2.connection3 = dict(c2, username="third", password="pw3")
+    l2.save(proj2)
+    back = Library()
+    back.load(proj2)
+    check(back.connection3["username"] == "third" and back.login_for(3)["username"] == "third", "the project file keeps a third login")
+    check(_Snap(back, account=3).conn["username"] == "third", "a server on account 3 streams with the third login")
     miss = subprocess.Popen([sys.executable, os.path.join(ROOT, "main.py"), "--serve", proj, "--account", "2", "--no-epg"],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     check("no second login" in miss.communicate(timeout=15)[0] and miss.returncode == 2, "--account 2 without a second login says so")

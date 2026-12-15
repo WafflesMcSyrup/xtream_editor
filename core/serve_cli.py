@@ -59,7 +59,8 @@ def run(args):
         return 2
     lib = Library()
     lib.load(project)
-    account = 2 if getattr(args, "account", 1) == 2 else 1
+    account = getattr(args, "account", 1)
+    account = account if account in (2, 3) else 1
     if lib.is_master:
         account = 1
         if not lib.logins():
@@ -69,16 +70,16 @@ def run(args):
               "provider (rebuild it in the editor with Edit > Build a master list).\n")
         args.refresh = False
         args.no_auto_refresh = True
-    elif account == 2:
-        if not lib.connection2.get("server"):
-            print("That project has no second login saved. In the app use File > Second login first.")
+    elif account in (2, 3):
+        if not lib.login_for(account).get("server"):
+            print("That project has no %s login saved. In the app use File > %s login first." % (("second", "Second") if account == 2 else ("third", "Third")))
             return 2
     elif not lib.connection.get("server"):
         print("That project has no provider login saved. Fetch from the server in the app first.")
         return 2
 
     fresh_items = None
-    if account == 2 and args.refresh:
+    if account != 1 and args.refresh:
         print("Skipping --refresh: the first server keeps the project file up to date.")
     elif args.refresh:
         print("Refreshing from the provider (your edits are kept)...")
@@ -87,10 +88,10 @@ def run(args):
         print("  ", lib.merge_server(fresh_items))
 
     # command line wins, then saved settings
-    second = account == 2                              # the second server gets its own port, user name and password
-    port = args.port or int(s.get("xs_port", 8090)) + (1 if second else 0)
-    user = args.user or ((s.get("xs_user") or "local") + ("2" if second else ""))
-    pass_key = "xs_pass2" if second else "xs_pass"
+    second = account != 1                              # the second server gets its own port, user name and password
+    port = args.port or int(s.get("xs_port", 8090)) + (account - 1)
+    user = args.user or ((s.get("xs_user") or "local") + ("" if account == 1 else str(account)))
+    pass_key = {2: "xs_pass2", 3: "xs_pass3"}.get(account, "xs_pass")
     password = args.password or s.get(pass_key)
     if not password:
         password = cfg.make_password()
@@ -166,7 +167,7 @@ def run(args):
             try:
                 new = Library()
                 new.load(project)
-                if not (new.logins() if new.is_master else (new.connection2 if second else new.connection).get("server")):
+                if not (new.logins() if new.is_master else new.login_for(account).get("server")):
                     raise ValueError("no provider login in the file")
                 if fresh_items is not None:        # keep the startup --refresh results
                     new.merge_server(fresh_items)

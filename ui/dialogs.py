@@ -20,8 +20,9 @@ from core.xtream import DEFAULT_UA, parse_link
 
 
 class ConnectDialog(QDialog):
-    def __init__(self, parent, conn, title="Connect to Xtream server", ok_text="Fetch channels", note=""):
+    def __init__(self, parent, conn, title="Connect to Xtream server", ok_text="Fetch channels", note="", removable=""):
         super().__init__(parent)
+        self.removable, self.removed = removable, False
         self.setWindowTitle(title)
         self.setMinimumWidth(580)
         form = QFormLayout(self)
@@ -58,7 +59,16 @@ class ConnectDialog(QDialog):
         box.button(QDialogButtonBox.Ok).setText(ok_text)
         box.accepted.connect(self._ok)
         box.rejected.connect(self.reject)
+        if removable:
+            rb = box.addButton(removable, QDialogButtonBox.DestructiveRole)
+            rb.clicked.connect(self._remove)
         form.addRow(box)
+
+    def _remove(self):
+        if QMessageBox.question(self, "Remove login", "Remove this login from the project?\n\n"
+                                "(Press Ctrl+S afterwards to save the project without it.)") == QMessageBox.Yes:
+            self.removed = True
+            self.accept()
 
     def _parse(self, text):
         p = parse_link(text)
@@ -68,6 +78,9 @@ class ConnectDialog(QDialog):
             self.pw.setText(p["password"])
 
     def _ok(self):
+        if self.removable and not (self.server.text().strip() or self.user.text().strip() or self.pw.text()):
+            self._remove()                      # everything cleared: that means "remove it"
+            return
         if not (self.server.text().strip() and self.user.text().strip() and self.pw.text()):
             QMessageBox.warning(self, "Missing info", "Server, username and password are all needed.")
             return
@@ -190,7 +203,7 @@ class EpgSourcesDialog(QDialog):
 
 
 class ExportDialog(QDialog):
-    def __init__(self, parent, counts, settings, lan_base, can_merge):
+    def __init__(self, parent, counts, settings, lan_base, can_merge, shown=None, total=0):
         super().__init__(parent)
         self.setWindowTitle("Export playlist")
         self.setMinimumWidth(560)
@@ -205,6 +218,13 @@ class ExportDialog(QDialog):
             cb.setChecked(n > 0)
             cb.setEnabled(n > 0)
             gl.addWidget(cb)
+        self.only_shown = QCheckBox(f"Only what's in the current view ({shown:,} of {total:,} items shown)"
+                                    if shown is not None else "Only what's in the current view")
+        self.only_shown.setToolTip("Uses the filter, category and search you have on screen, for example just your "
+                                   "Favorites. Untick it to export the whole list.")
+        self.only_shown.setChecked(shown is not None and shown < total)
+        self.only_shown.setVisible(shown is not None)
+        gl.addWidget(self.only_shown)
         lay.addWidget(g)
 
         g2 = QGroupBox("Files")
@@ -284,7 +304,8 @@ class ExportDialog(QDialog):
                 "live_ext": self.live_ext.currentText(), "folder": self.folder.text().strip(),
                 "base": self.base.text().strip() or "playlist", "epg_mode": mode,
                 "gz": self.gz.isChecked(), "base_url": self.base_url.text().strip().rstrip("/"),
-                "placeholders": self.fill.isChecked() and mode == "merge" and "live" in kinds}
+                "placeholders": self.fill.isChecked() and mode == "merge" and "live" in kinds,
+                "only_shown": self.only_shown.isChecked()}
 
 
 class ServeDialog(QDialog):
@@ -1912,6 +1933,53 @@ class TermsDialog(QDialog):
         lay.addLayout(row)
 
 
+class StartupTabsDialog(QDialog):
+    """Asked at startup when more than one project was open last time: reopen all, pick some, or start fresh."""
+
+    def __init__(self, parent, paths):
+        super().__init__(parent)
+        self.setWindowTitle("Reopen your projects?")
+        self.setMinimumWidth(520)
+        self.paths = list(paths)
+        self.choice = "none"
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("These projects were open last time. Tick the ones you want back, "
+                             "or start with a blank editor."))
+        self.lst = QListWidget()
+        for pth in self.paths:
+            it = QListWidgetItem(f"{os.path.basename(pth)}    ({os.path.dirname(pth)})")
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked)
+            it.setToolTip(pth)
+            self.lst.addItem(it)
+        lay.addWidget(self.lst)
+        self.remember = QCheckBox("Don't ask again (remember Reopen all / Start fresh; change it under File > At startup)")
+        lay.addWidget(self.remember)
+        row = QHBoxLayout()
+        b_all = QPushButton("Reopen all")
+        b_sel = QPushButton("Reopen ticked")
+        b_none = QPushButton("Start fresh")
+        b_all.clicked.connect(lambda: self._pick("all"))
+        b_sel.clicked.connect(lambda: self._pick("some"))
+        b_none.clicked.connect(lambda: self._pick("none"))
+        b_all.setDefault(True)
+        row.addStretch(1)
+        for b in (b_none, b_sel, b_all):
+            row.addWidget(b)
+        lay.addLayout(row)
+
+    def _pick(self, how):
+        self.choice = how
+        self.accept()
+
+    def chosen(self):
+        if self.choice == "all":
+            return list(self.paths)
+        if self.choice == "some":
+            return [p for i, p in enumerate(self.paths) if self.lst.item(i).checkState() == Qt.Checked]
+        return []
+
+
 class SortDialog(QDialog):
     """Pick what to sort A-Z: which types, how, and all categories or just the ones selected in the sidebar."""
 
@@ -1981,11 +2049,15 @@ def confirm_changes(parent, ch):
     box.setText(f"{total:,} item{'s' if total != 1 else ''} will be changed:")
     box.setInformativeText("\n".join("  \u2022 " + t for t in lines)
                            + "\n\nYou can undo this afterward with the Undo last action button (or Ctrl+Z).")
-    again = QCheckBox("Don't ask me again")
+    again = QCheckBox("Don't ask me again", box)    # owned by the box, so Python can't free it early
     box.setCheckBox(again)
     box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
     box.button(QMessageBox.Ok).setText("Apply")
-    return box.exec() == QMessageBox.Ok, again.isChecked()
+    ok = box.exec() == QMessageBox.Ok
+    dont_ask = again.isChecked()
+    box.setParent(None)                    # gone now, not left hidden under the window
+    box.deleteLater()
+    return ok, dont_ask
 
 
 # ---- duplicate finder ------------------------------------------------------
@@ -3202,6 +3274,7 @@ class MasterListDialog(QDialog):
             cancel = box.addButton(QMessageBox.Cancel)
             box.exec()
             clicked = box.clickedButton()
+            box.deleteLater()                 # don't leave hidden message boxes lying around
             if clicked is cancel or clicked is None:
                 return
             if clicked is skip:
@@ -3226,3 +3299,172 @@ class MasterListDialog(QDialog):
     def open_master(self):
         if self.on_open and self.master_path:
             self.on_open(self.master_path)
+
+
+class ImportLogosDialog(QDialog):
+    """Preview of the logo import: which of your channels get which logo address. Tick what to apply."""
+    COLORS = {"Exact": "#43a047", "Good": "#e69500", "No match": "#9e9e9e", "Already set": "#42a5f5", "Conflict": "#e53935", "Has good ID": "#8e6bbf"}
+    TITLE = "Import logos from list"
+    FIELD = "logo"                       # the item field this import fills in
+    HEADERS = ["Use", "Channel in logo list", "Channel in your list", "Current logo", "New logo", "Match"]
+    HAS_BASE = True
+    PREVIEW_COLS = (3, 4)                # columns holding logo addresses, which pop up a picture on hover
+
+    def __init__(self, parent, rows, items, base, on_apply):
+        """rows: [(channel, logo file)]. items: every item. on_apply(changes) applies [(item, 'logo', url)]
+        and returns how many changed."""
+        super().__init__(parent)
+        from core import logos
+        self._logos = logos
+        self.setWindowTitle(self.TITLE)
+        self.resize(1150, 640)
+        self.rows, self.items, self.on_apply = rows, list(items), on_apply
+        self.applied = 0
+        self.plan = []
+        self._busy = False
+
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        if self.HAS_BASE:
+            top.addWidget(QLabel("<b>Logo folder address:</b>"))
+        self.base = QLineEdit(base)
+        self.base.setPlaceholderText("http://192.168.1.50:9090/")
+        self.base.setToolTip("Where your logo files can be reached from your players. The file name is added on the end.")
+        self.base.editingFinished.connect(self._rebuild)
+        if self.HAS_BASE:
+            top.addWidget(self.base, 1)
+            b = QPushButton("Update preview")
+            b.clicked.connect(self._rebuild)
+            top.addWidget(b)
+            lay.addLayout(top)
+        self.summary = QLabel()
+        lay.addWidget(self.summary)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(self.HEADERS)
+        if self.PREVIEW_COLS:
+            from .logo_preview import LogoHover
+            self.hover = LogoHover(self.table, {c: (lambda i: i.data() or "") for c in self.PREVIEW_COLS})
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(24)
+        hh = self.table.horizontalHeader()
+        for c in (1, 2, 3, 4):
+            hh.setSectionResizeMode(c, QHeaderView.Stretch)
+        for c, w in ((0, 46), (5, 90)):
+            self.table.setColumnWidth(c, w)
+        self.table.itemChanged.connect(lambda *_: self._update_summary())
+        lay.addWidget(self.table, 1)
+
+        bot = QHBoxLayout()
+        for text, st in (("Tick all matches", True), ("Untick all", False)):
+            bb = QPushButton(text)
+            bb.clicked.connect(lambda _=False, s=st: self._tick_all(s))
+            bot.addWidget(bb)
+        bot.addStretch(1)
+        self.b_apply = QPushButton()
+        self.b_apply.clicked.connect(self._apply)
+        bot.addWidget(self.b_apply)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        bot.addWidget(close)
+        lay.addLayout(bot)
+        self._rebuild()
+
+    # -- helpers
+    def _make_plan(self):
+        return self._logos.plan(self.rows, self.items, self.base.text())
+
+    def _rebuild(self):
+        self._busy = True
+        self.plan = self._make_plan()
+        t = self.table
+        t.setRowCount(len(self.plan))
+        for r, p in enumerate(self.plan):
+            it = p["item"]
+            use = QTableWidgetItem()
+            can = it is not None and p["status"] not in (self._logos.SAME, "Conflict") and bool(p["value"])
+            use.setFlags((Qt.ItemIsEnabled | Qt.ItemIsUserCheckable) if can else Qt.ItemIsEnabled)
+            if can:
+                use.setCheckState(Qt.Unchecked if p["status"] == "Has good ID" else Qt.Checked)
+            t.setItem(r, 0, use)
+            cells = [p["channel"], it.name if it else "", getattr(it, self.FIELD) if it else "", p["value"], p["status"]]
+            for c, text in enumerate(cells, start=1):
+                cell = QTableWidgetItem(text)
+                if c == 5:
+                    cell.setForeground(QBrush(QColor(self.COLORS.get(text, "#888"))))
+                t.setItem(r, c, cell)
+        self._busy = False
+        self._update_summary()
+
+    def ticked(self):
+        out = []
+        for r, p in enumerate(self.plan):
+            cell = self.table.item(r, 0)
+            if p["item"] is not None and cell is not None and cell.checkState() == Qt.Checked:
+                out.append(p)
+        return out
+
+    def _update_summary(self):
+        if self._busy:
+            return
+        lg = self._logos
+        n = {k: sum(1 for p in self.plan if p["status"] == k) for k in (lg.EXACT, lg.GOOD, lg.SAME, lg.NO_MATCH, "Conflict", "Has good ID")}
+        tk = len(self.ticked())
+        no_base = self.HAS_BASE and not self.base.text().strip()
+        self.summary.setText(self._summary_text(n, no_base))
+        self.b_apply.setText(self._apply_text(tk))
+        self.b_apply.setEnabled(tk > 0 and not no_base)
+
+    def _summary_text(self, n, no_base):
+        lg = self._logos
+        return (f"{len(self.rows)} logos in the list: {n[lg.EXACT]} exact, {n[lg.GOOD]} close, "
+                f"{n[lg.SAME]} already set, {n[lg.NO_MATCH]} with no matching channel in your list."
+                + ("  <b>Type the logo folder address above first.</b>" if no_base else ""))
+
+    def _apply_text(self, tk):
+        return f"Apply {tk:,} logo{'s' if tk != 1 else ''}"
+
+    def _tick_all(self, on):
+        self._busy = True
+        for r in range(self.table.rowCount()):
+            cell = self.table.item(r, 0)
+            if cell is not None and cell.flags() & Qt.ItemIsUserCheckable:
+                cell.setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self._busy = False
+        self._update_summary()
+
+    def _apply(self):
+        changes = [(p["item"], self.FIELD, p["value"]) for p in self.ticked()]
+        if not changes:
+            return
+        self.applied = self.on_apply(changes) or 0
+        self.accept()
+
+
+class ImportEpgIdsDialog(ImportLogosDialog):
+    """Preview of the EPG ID import: which of your channels get which guide ID. Tick what to apply."""
+    TITLE = "Import EPG IDs from list"
+    FIELD = "epg_id"
+    HEADERS = ["Use", "Channel in the list", "Channel in your list", "Current EPG ID", "New EPG ID", "Match"]
+    HAS_BASE = False
+    PREVIEW_COLS = ()
+
+    def __init__(self, parent, rows, items, on_apply):
+        from core import epgids
+        self._epgids = epgids
+        super().__init__(parent, rows, items, "", on_apply)
+
+    def _make_plan(self):
+        return self._epgids.plan(self.rows, self.items)
+
+    def _summary_text(self, n, no_base):
+        lg = self._logos
+        return (f"{len(self.rows)} channels in the list: {n[lg.EXACT]} exact, {n[lg.GOOD]} close, "
+                f"{n[lg.SAME]} already set, {n['Has good ID']} already have a different good ID (unticked), {n['Conflict']} conflicting, {n[lg.NO_MATCH]} with no matching channel "
+                "in your list. Channels not in the list are left alone.")
+
+    def _apply_text(self, tk):
+        return f"Apply {tk:,} EPG ID{'s' if tk != 1 else ''}"
+

@@ -226,6 +226,121 @@ try:
     check(sum(1 for it in win.lib.items if it.fav) == before, "import is one undoable step")
     dialogs.ImportFavoritesDialog.exec = _real_imp
 
+    # ---- logo import (file -> preview -> applied -> one undo)
+    lg_csv = os.path.join(tempfile.mkdtemp(), "logo_map.csv")
+    open(lg_csv, "w", encoding="utf-8").write("channel,logo_file,source,result\nChannel 1234,Chan 1234.png,x,saved\n"
+                                              "Channel 1235,Chan&1235.png,x,saved\nNo Such Channel Anywhere,none.png,x,saved\n")
+    QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (lg_csv, ""))
+    _real_lg = dialogs.ImportLogosDialog.exec
+
+    def _drive_logos(self):
+        check(len(self.rows) == 3, "logo import: list read")
+        check(not self.b_apply.isEnabled(), "logo import: Apply stays off until a folder address is typed")
+        self.base.setText("http://192.168.1.50:9090/")
+        self._rebuild()
+        got = {p["channel"]: p for p in self.plan}
+        check(got["Channel 1234"]["status"] == "Exact" and got["No Such Channel Anywhere"]["item"] is None,
+              "logo import: matches and no-matches shown")
+        check(len(self.ticked()) == 2 and self.b_apply.isEnabled(), "logo import: matches start ticked")
+        lg_seen.update({q["channel"]: q["item"] for q in self.plan if q["item"] is not None})
+        self._apply()
+        return True
+    lg_seen = {}
+    dialogs.ImportLogosDialog.exec = _drive_logos
+    win.cfg["logo_base"] = ""
+    win.a_implogos.trigger()
+    c34 = [lg_seen["Channel 1234"]] if "Channel 1234" in lg_seen else []
+    c35 = [lg_seen["Channel 1235"]] if "Channel 1235" in lg_seen else []
+    check(c34 and c34[0].logo == "http://192.168.1.50:9090/Chan%201234.png" and "logo" in c34[0].edits,
+          "logo import: address set (spaces made safe) and kept through re-sync")
+    check(c35 and c35[0].logo == "http://192.168.1.50:9090/Chan%261235.png", "logo import: & made safe")
+    check(win.cfg.get("logo_base") == "http://192.168.1.50:9090/", "logo import: folder address remembered")
+    win.undo()
+    check(c34[0].logo != "http://192.168.1.50:9090/Chan%201234.png" and c35[0].logo != "http://192.168.1.50:9090/Chan%261235.png",
+          "logo import is one undoable step")
+    dialogs.ImportLogosDialog.exec = _real_lg
+
+    # ---- EPG ID import
+    ei_csv = os.path.join(tempfile.mkdtemp(), "ids.csv")
+    open(ei_csv, "w", encoding="utf-8").write("m3u_name,epg_id,note\nChannel 1234,New.One.us2,x\nChannel 1235,New.Two.us2,x\n"
+                                              "No Such Channel Anywhere,N.us2,x\n")
+    QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (ei_csv, ""))
+    _real_ei = dialogs.ImportEpgIdsDialog.exec
+    ei_seen = {}
+
+    def _drive_epg(self):
+        check(len(self.rows) == 3 and not hasattr(self, "_nope"), "EPG import: list read")
+        got = {p["channel"]: p for p in self.plan}
+        check(got["No Such Channel Anywhere"]["item"] is None and got["Channel 1234"]["item"] is not None,
+              "EPG import: matches and no-matches shown")
+        check(len(self.ticked()) == 2 and self.b_apply.isEnabled(), "EPG import: matches start ticked, Apply on without an address")
+        ei_seen.update({q["channel"]: q["item"] for q in self.plan if q["item"] is not None})
+        self._apply()
+        return True
+    dialogs.ImportEpgIdsDialog.exec = _drive_epg
+    win.a_impepg.trigger()
+    e34, e35 = ei_seen.get("Channel 1234"), ei_seen.get("Channel 1235")
+    check(e34 and e34.epg_id == "New.One.us2" and "epg_id" in e34.edits and e35.epg_id == "New.Two.us2",
+          "EPG import: IDs set and kept through re-sync")
+    win.undo()
+    check(e34.epg_id != "New.One.us2" and e35.epg_id != "New.Two.us2", "EPG import is one undoable step")
+    dialogs.ImportEpgIdsDialog.exec = _real_ei
+
+    # ---- logo hover preview
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QColor, QImage
+    img = QImage(200, 104, QImage.Format_ARGB32)
+    img.fill(QColor("white"))
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    img.save(buf, "PNG")
+    png = bytes(buf.data())
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/ok.png":
+                self.send_response(200); self.send_header("Content-Type", "image/png"); self.end_headers(); self.wfile.write(png)
+            elif self.path == "/text.png":
+                self.send_response(200); self.end_headers(); self.wfile.write(b"not a picture")
+            else:
+                self.send_error(404)
+
+        def log_message(self, *a):
+            pass
+    hs = HTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=hs.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{hs.server_port}"
+    hv = win.logo_hover
+    check(4 in hv.column_urls, "logo hover: main table's Logo URL column is wired")
+
+    def _hover(url):
+        hv.cur = (0, 4, url)
+        hv._show()
+        for _ in range(100):
+            app.processEvents()
+            if not hv.pending:
+                break
+            time.sleep(0.02)
+        app.processEvents()
+    _hover(base_url + "/ok.png")
+    check(hv.cache[base_url + "/ok.png"][1] == "200 x 104" and hv.popup.isVisible(), "logo hover: picture loads, size shown, popup visible")
+    n_before = len(hv.cache)
+    _hover(base_url + "/ok.png")
+    check(len(hv.cache) == n_before and not hv.pending, "logo hover: second hover comes from memory")
+    _hover(base_url + "/missing.png")
+    check("404" in hv.cache[base_url + "/missing.png"][1], "logo hover: missing picture says so")
+    _hover(base_url + "/text.png")
+    check("isn't a picture" in hv.cache[base_url + "/text.png"][1], "logo hover: non-picture says so")
+    _hover("tvg-logo-without-address")
+    check("Not a web address" in hv.popup.text(), "logo hover: non-web text explained")
+    hv._hide()
+    check(not hv.popup.isVisible(), "logo hover: hides")
+    check(dialogs.ImportLogosDialog.PREVIEW_COLS == (3, 4) and dialogs.ImportEpgIdsDialog.PREVIEW_COLS == (),
+          "logo hover: on in the logo import preview, off in the EPG one")
+    hs.shutdown()
+
     # ---- new since last sync
     for it in win.lib.items[:3]:
         it.new = True
@@ -975,6 +1090,7 @@ try:
             return b
         def exec(self): pass
         def clickedButton(self): return self.btns["Skip these"]
+        def deleteLater(self): pass
     _dl.QMessageBox_orig = _dl.QMessageBox
     class _MB(_Box):
         Cancel, AcceptRole, RejectRole, DestructiveRole = _dl.QMessageBox.Cancel, _dl.QMessageBox.AcceptRole, _dl.QMessageBox.RejectRole, _dl.QMessageBox.DestructiveRole
@@ -1089,6 +1205,7 @@ try:
     win._set_lib(_keep)
     # --- second login
     class _FakeDlg:
+        removed = False
         def __init__(self, *a, **k): pass
         def exec(self): return True
         def values(self): return {"server": "http://127.0.0.1:1", "username": "two", "password": "pw2", "ua": "t"}
@@ -1100,10 +1217,124 @@ try:
     win.second_login()
     wait(win)
     check(win.lib.connection2.get("username") == "two" and win.lib.dirty, "Second login is saved in the project and marks it unsaved")
-    mw.ConnectDialog = _RealCD
     mw.XtreamClient.authenticate = _real_auth
+    # removing it again
+    class _RemDlg:
+        seen = None
+        def __init__(self, *a, **k):
+            _RemDlg.seen = k.get("removable")
+            self.removed = True
+        def exec(self): return True
+    mw.ConnectDialog = _RemDlg
+    win.lib.dirty = False
+    win.second_login()
+    check(_RemDlg.seen and win.lib.connection2 == {} and win.lib.dirty, "the dialog offers Remove second login, and removing clears it and marks the project unsaved")
+    mw.ConnectDialog = _RealCD
+    from ui.dialogs import ConnectDialog as _CD2
+    d = _CD2(win, {}, "Second login", "Save", "", removable="Remove second login")
+    for f in (d.server, d.user, d.pw, d.label):
+        f.setText("")
+    from PySide6.QtWidgets import QMessageBox as _QMB
+    _qq = _QMB.question
+    _QMB.question = staticmethod(lambda *a, **k: _QMB.Yes)
+    d._ok()
+    _QMB.question = _qq
+    check(d.removed, "clearing every field and pressing Save counts as removing it")
+    d2 = _CD2(win, {}, "Connect", "Fetch")
+    check(d2.removable == "" and d2.removed is False, "the normal connect dialog has no remove button")
     win.lib.connection2 = {}
     win.lib.dirty = False
+    # --- project tabs
+    from core.models import Library as _Lib, Item as _ItT
+    def _mk(name, nitems):
+        l = _Lib()
+        l.items = [_ItT("live", f"{name}{n}", f"{name} ch {n}", "Cat", num=n) for n in range(nitems)]
+        l.index = {it.key: it for it in l.items}
+        pth = os.path.join(TMP, name + ".xtp")
+        l.save(pth)
+        return pth
+    tp = [_mk(f"tab{n}", 3 + n) for n in range(5)]
+    _oldinfo = win.info
+    win.info = lambda t, m: msgs.append((t, m))
+    _keepT = win.lib
+    win._set_lib(_Lib())                      # a blank editor to start from
+    win.sessions = [mw.Session(win.lib)]
+    win.cur = 0
+    win.ptabs.blockSignals(True)
+    while win.ptabs.count() > 1:
+        win.ptabs.removeTab(1)
+    win.ptabs.setCurrentIndex(0)
+    win.ptabs.blockSignals(False)
+    win._load_project(tp[0]); wait(win)
+    check(len(win.sessions) == 1 and win.lib.path == tp[0], "opening a project into a blank editor reuses it (no extra tab)")
+    check(not win.ptabs.isVisible() or len(win.sessions) == 1, "the tab strip stays hidden with one project")
+    win.search.setText("zzzz")
+    win._load_project(tp[1]); wait(win)
+    check(len(win.sessions) == 2 and win.ptabs.count() == 2 and win.lib.path == tp[1] and win.ptabs.currentIndex() == 1,
+          "a second project opens in its own tab")
+    check(win.search.text() == "" and len(win.model.rows) == 4, "the new tab starts with its own clean view")
+    win.ptabs.setCurrentIndex(0)
+    check(win.lib.path == tp[0] and win.search.text() == "zzzz", "switching back restores that tab's project and search")
+    win.search.setText("")
+    n0 = len(msgs)
+    win._load_project(tp[1])
+    check(len(msgs) == n0 + 1 and msgs[-1][0] == "Already open" and "close the current one" in msgs[-1][1].lower()
+          and len(win.sessions) == 2 and win.lib.path == tp[1], "opening the same project twice shows the message and jumps to the open tab")
+    win._load_project(tp[2]); wait(win)
+    win._load_project(tp[3]); wait(win)
+    check(len(win.sessions) == 4, "up to four projects can be open")
+    n0 = len(msgs)
+    win._load_project(tp[4]); wait(win)
+    check(len(msgs) == n0 + 1 and msgs[-1][0] == "Too many projects open" and len(win.sessions) == 4, "a fifth is refused with a message")
+    win.lib.dirty = True
+    win._update_title()
+    check(win.ptabs.tabText(win.cur).endswith("*"), "an unsaved project's tab shows a star")
+    win.lib.dirty = False
+    win.ptabs.setCurrentIndex(3)
+    win.lib.dirty = False
+    win.close_project()
+    check(len(win.sessions) == 3 and win.ptabs.count() == 3 and win.lib.path == tp[2], "closing a tab removes just that project")
+    win.cfg["open_tabs"] = []
+    from ui.dialogs import StartupTabsDialog as _STD
+    sd = _STD(win, tp[:3])
+    sd.lst.item(1).setCheckState(Qt.Unchecked)
+    sd._pick("some")
+    check(sd.chosen() == [tp[0], tp[2]], "the startup dialog lets you pick which projects to reopen")
+    sd2 = _STD(win, tp[:3]); sd2._pick("all")
+    sd3 = _STD(win, tp[:3]); sd3._pick("none")
+    check(sd2.chosen() == tp[:3] and sd3.chosen() == [], "...or reopen all, or start fresh")
+    # startup restore
+    for _ in range(2):
+        win.close_project()
+    win.close_project()
+    check(len(win.sessions) == 1 and win._is_blank(), "closing every tab leaves one blank editor")
+    win.cfg["open_tabs"] = tp[:3]
+    win.cfg["tabs_startup"] = "all"
+    win._load_last(); wait(win); app.processEvents()
+    for _ in range(60):
+        if len(win.sessions) == 3:
+            break
+        wait(win); app.processEvents(); time.sleep(0.05)
+    check(len(win.sessions) == 3 and [s.lib.path for s in win.sessions] == tp[:3], "startup 'reopen all' brings every tab back, in order")
+    win.cfg["tabs_startup"] = "none"
+    for _ in range(3):
+        win.close_project()
+    win._load_last()
+    check(win._is_blank(), "startup 'start fresh' leaves a blank editor")
+    win.cfg["tabs_startup"] = "ask"
+    win.startup_actions["all"].trigger()
+    check(win.cfg["tabs_startup"] == "all", "the File > At startup menu saves the choice")
+    win.cfg["tabs_startup"] = "ask"
+    win.cfg["open_tabs"] = []
+    win._set_lib(_keepT)
+    win.sessions = [mw.Session(win.lib)]
+    win.cur = 0
+    win.ptabs.blockSignals(True)
+    while win.ptabs.count() > 1:
+        win.ptabs.removeTab(1)
+    win.ptabs.blockSignals(False)
+    win.refresh()
+    win.info = _oldinfo
     # --- name manager
     from core.models import Item as _It3
     nb = max(i.num for i in win.lib.items) + 1
@@ -1175,6 +1406,36 @@ try:
     ed.k_live.setChecked(False)
     check(ed.values()["placeholders"] is False, "no live channels in the export, nothing to fill")
     ed.close()
+    # --- drag rows from the table onto a category in the sidebar
+    from ui.table_model import MIME as _MIME
+    win.tabs.setCurrentIndex(0)
+    win.category = set()
+    win.refresh()
+    rows = [r for r in win.model.rows if not r.deleted][:2]
+    target = next(c for c in win.lib.categories() if c not in {r.category for r in rows})
+    md = win.model.mimeData([win.model.index(win.model.rows.index(r), 1) for r in rows])
+    keys = [tuple(x.split("\t")) for x in bytes(md.data(_MIME)).decode().splitlines()]
+    check(keys == [r.key for r in rows], "dragging rows carries which items they are")
+    before = [r.category for r in rows]
+    win.move_to_category(keys, target)
+    check(all(r.category == target and "category" in r.edits for r in rows), "dropping them on a category moves them there")
+    win.undo()
+    check([r.category for r in rows] == before, "one undo puts them all back")
+    check(bool(win.model.flags(win.model.index(0, 0)) & Qt.ItemIsDragEnabled), "table rows can be dragged")
+    check(win.cats.acceptDrops(), "the category list takes drops")
+    pic = mw.drag_picture([r.name for r in rows], 2, win.table.font(), win.table.palette())
+    img = pic.toImage()
+    check(0 < pic.width() <= 320 and 0 < img.pixelColor(pic.width() // 2, pic.height() // 2).alpha() < 255,
+          "the drag picture is small and see-through")
+    li = win.cats.item(1)
+    win.cats._light(li)
+    check(li.background().color() == mw.DROP_BG and li.font().bold(), "the category under the pointer lights up")
+    win.cats._light(None)
+    check(li.background().style() == Qt.NoBrush and not li.font().bold(), "and goes back to normal after")
+    win.cats._light(li)
+    win.refresh()                                     # the list is rebuilt mid-drag
+    win.cats._light(None)
+    check(True, "a rebuilt list mid-drag doesn't crash")
     # --- remembers window size, divider and column widths
     win.resize(700, 500)
     from PySide6.QtWidgets import QWidget as _QW

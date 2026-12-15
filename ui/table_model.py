@@ -1,13 +1,14 @@
 """Virtualized table model: only visible rows are ever touched, so 100k+ rows stay snappy."""
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtCore import QAbstractTableModel, QMimeData, QModelIndex, Qt
 from PySide6.QtGui import QBrush, QColor, QFont
 
 from core.models import KIND_LABEL
 
 COLS = ["#", "Name", "Category", "EPG ID", "Logo URL", "Type", "Status", "Source"]
 FIELD = {1: "name", 2: "category", 3: "epg_id", 4: "logo"}
+MIME = "application/x-xtream-editor-items"   # dragged rows: one "kind<TAB>id" per line
 
 _EDITED_BG = QBrush(QColor(255, 215, 0, 55))
 _GONE_FG = QBrush(QColor(210, 120, 30))
@@ -95,7 +96,7 @@ class ItemModel(QAbstractTableModel):
         return None
 
     def flags(self, index):
-        f = Qt.ItemIsEnabled | Qt.ItemIsSelectable
+        f = Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
         c = index.column()
         if c in FIELD:
             it = self.rows[index.row()]
@@ -118,6 +119,22 @@ class ItemModel(QAbstractTableModel):
         self.on_edit(it, field, value)
         self.dataChanged.emit(self.index(index.row(), 0), self.index(index.row(), len(COLS) - 1))
         return True
+
+    # ---- drag rows onto a category ---------------------------------------
+    def mimeTypes(self):
+        return [MIME]
+
+    def mimeData(self, indexes):
+        keys = []
+        for r in sorted({i.row() for i in indexes if i.isValid()}):
+            if r < len(self.rows):
+                keys.append(f"{self.rows[r].kind}\t{self.rows[r].id}")
+        md = QMimeData()
+        md.setData(MIME, "\n".join(keys).encode("utf-8"))
+        return md
+
+    def supportedDragActions(self):
+        return Qt.MoveAction
 
     # ---- rows / sorting --------------------------------------------------
     def _key(self):

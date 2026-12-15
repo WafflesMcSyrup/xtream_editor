@@ -1,5 +1,17 @@
 # Changelog
 
+## 6.5 (2026-12-15)
+
+- **Export just what's in view**: the Export playlist window has an "Only what's in the current view" box, so a Favorites filter (or any category/search) exports only those channels, and their guide entries.
+- **Local server guide**: matches guide data to channels by name when the IDs don't line up, keeps a saved guide copy per login, reuses a guide downloaded in the last 10 minutes, retries a failed download after 5, 15 and 30 minutes and 2 hours, says which source failed, and keeps the previous guide if a new one is far smaller. Logins are hidden in the log.
+- **For launcher programs**: the server answers `/_admin/status` and `/_admin/rebuild-guide`, to this PC only.
+- **Import logos from a list** (Edit menu): fill in channel logo addresses in bulk from a channel/logo-file CSV plus the address of the folder that serves your logos. Preview first, untick anything you don't want, one undo step.
+- **Logo preview on hover**: mouse over a logo address (channel table or the Import logos preview) to see the picture and its size.
+- **Import EPG IDs from a list** (Edit menu): fill in EPG IDs in bulk from a channel/ID CSV such as `mapped_channels_final.csv`. Preview with current vs new ID, untick anything you don't want, channels that already have a good guide ID start unticked, one undo step.
+- **Project tabs**: keep up to four projects open at once, each in its own tab with its own search and filters. Opening the same project twice is blocked with a message. **File > At startup** chooses whether to ask which projects to reopen (default), reopen them all, or start blank. Closing a tab (or Ctrl+W) asks about unsaved changes for just that project.
+- **Third login** (File > Third login): save a third provider account in the project and run a third server with `--account 3`.
+- Fixed: a saved second login couldn't be removed. **File > Second login** now has a **Remove second login** button, and clearing every field and pressing Save also removes it.
+
 ## 6.4 (2026-10-29)
 
 - **Label** box at the top of the Fetch from Server (and Second login) dialog, so you can name each list (e.g. "Provider A - Home"). It's saved in the project, shows in the window title, and the master list builder uses it instead of the file name.

@@ -1,13 +1,17 @@
 """XMLTV handling: download, scan channel ids, name-matching, streaming merge."""
 from __future__ import annotations
 
+import collections
 import gzip
 import hashlib
+import json
 import os
 import re
+import tempfile
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape, quoteattr
 from pathlib import Path
 
 import requests
@@ -68,9 +72,36 @@ def local_stamp(src):
     return [st.st_mtime_ns, st.st_size] if st else None
 
 
+def _cache_key(url):
+    return hashlib.sha1(url.encode()).hexdigest()[:16]
+
+
+def shared_key_url(url):
+    """The provider's own guide (.../xmltv.php?username=..&password=..) is the same for every login on that
+    provider, so the saved copy is named from the address WITHOUT the login. A new or second account then
+    reuses the copy that is already there instead of starting empty."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.path.endswith("/xmltv.php"):
+        return urllib.parse.urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, "", ""))
+    return url
+
+
 def cache_path(url):
+    """Each login keeps its own saved copy. (They were once shared per provider, but a provider's guide depends on the
+    login: a smaller account returns fewer channels, and whichever server fetched last then replaced the good copy.)"""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    return CACHE_DIR / (hashlib.sha1(url.encode()).hexdigest()[:16] + ".xml")
+    return CACHE_DIR / (_cache_key(url) + ".xml")
+
+
+def is_fresh(url, max_age_seconds):
+    """True if a downloaded copy of this guide is newer than max_age_seconds (so no need to fetch it again)."""
+    if local_path(url):
+        return False
+    try:
+        import time
+        return time.time() - cache_path(url).stat().st_mtime < max_age_seconds
+    except OSError:
+        return False
 
 
 def source_path(src):
@@ -223,13 +254,74 @@ def refresh_sources(sources, ua, progress=noop_progress, cancelled=never_cancell
     return idx, errors
 
 
+# ---- name bridge -------------------------------------------------------------
+# A channel whose guide id isn't in any guide (or has no shows there) can still be matched by its NAME: another app does
+# that, and it is why a provider's own guide can look complete elsewhere. Bridged shows are copied under the channel's
+# own id, so nothing changes for the players.
+BRIDGE_VERSION = 2
+BRIDGE_MAX_CANDIDATES = 4
+BRIDGE_SPOOL_LIMIT = 400 * 1048576
+
+
+def _region_of_id(cid):
+    m = re.search(r"\.([a-z]{2})$", (cid or "").lower())
+    return m.group(1) if m else ""
+
+
+def _region_of_name(name):
+    m = re.match(r"^\s*\|?\s*([A-Za-z]{2,3})\s*[|:]", name or "")
+    r = m.group(1).lower() if m else ""
+    return {"gb": "uk"}.get(r, r)
+
+
+def _index_channel(by_key, i, cid, names):
+    """Remember a guide channel under its names (best), and under its id without the country ending."""
+    keys = []
+    for n in names:
+        k = norm(n)
+        if len(k) >= 3:
+            keys.append((0, k))
+    base = norm(cid.rsplit(".", 1)[0] if re.search(r"\.[a-z]{2}$", cid.lower()) else cid)
+    if len(base) >= 3:
+        keys.append((1, base))
+    for rank, k in keys:
+        lst = by_key.setdefault(k, [])
+        if not any(h[2] == cid for h in lst):
+            lst.append((rank, i, cid))
+
+
+def bridge_candidates(names, by_key):
+    """{your channel's guide id: [guide channel ids that carry the same name]}, best first: same country, then names
+    before ids, then the earlier guide."""
+    out = {}
+    for w, name in (names or {}).items():
+        k = norm(name)
+        hits = by_key.get(k) if len(k) >= 3 else None
+        if not hits and len(k) >= 3:
+            # "Bravo West" / "Discovery East" with no guide of its own: use the plain channel's shows
+            k2 = re.sub(r"(west|east|pacific)$", "", k)
+            hits = by_key.get(k2) if k2 != k and len(k2) >= 3 else None
+        if not hits:
+            continue
+        region = _region_of_id(w) or _region_of_name(name)
+        ranked = sorted(hits, key=lambda h: (0 if region and _region_of_id(h[2]) == region else 1, h[0], h[1]))
+        ids = []
+        for _, _, g in ranked:
+            if g != w and g not in ids:
+                ids.append(g)
+        if ids:
+            out[w] = ids[:BRIDGE_MAX_CANDIDATES]
+    return out
+
+
 # ---- merge -------------------------------------------------------------------
 def merge_xmltv(sources, wanted_ids, out_path, ua, gz=False,
-                progress=noop_progress, cancelled=never_cancelled, fill=None):
+                progress=noop_progress, cancelled=never_cancelled, fill=None, names=None):
     """Merge cached guides into one file holding only `wanted_ids`.
     Earlier sources win when two have the same channel id.
     sources: [(label, url)] in priority order. Downloads any that aren't cached yet.
-    fill: optional {guide id: channel name}; any of those the guides don't have get placeholder programs."""
+    fill: optional {guide id: channel name}; any of those the guides don't have get placeholder programs.
+    names: optional {guide id: channel name}; a channel the guides have no shows for under its id is matched by name."""
     if not wanted_ids and not fill:
         raise EpgError("No EPG IDs on the channels being exported, nothing to merge.")
     paths = []
@@ -245,6 +337,7 @@ def merge_xmltv(sources, wanted_ids, out_path, ua, gz=False,
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     opener = gzip.open if gz else open
     chosen, stats = {}, {"channels": 0, "programs": 0, "placeholder_programs": 0}
+    by_key, gdisp, spool = {}, {}, None
     with opener(out_path, "wt", encoding="utf-8") as out:
         out.write('<?xml version="1.0" encoding="UTF-8"?>\n'
                   '<tv generator-info-name="Xtream Editor">\n')
@@ -259,32 +352,109 @@ def merge_xmltv(sources, wanted_ids, out_path, ua, gz=False,
                     if el.tag == "channel":
                         seen_channel = True
                         cid = el.get("id")
+                        if names and cid:
+                            shown = [(d.text or "").strip() for d in el.findall("display-name") if d.text]
+                            _index_channel(by_key, i, cid, shown)
+                            gdisp.setdefault(cid, shown[0] if shown else cid)
                         if cid in wanted_ids and cid not in chosen:
                             chosen[cid] = i
                             out.write(_to_str(el) + "\n")
                     elif seen_channel:
                         break
+        cand = bridge_candidates(names, by_key)
+        bridge_from = collections.defaultdict(list)
+        for w, gs in cand.items():
+            for g in gs:
+                bridge_from[g].append(w)
+        for w in cand:                               # not in any guide's channel list: give it a channel entry now
+            if w not in chosen:
+                out.write(f"<channel id={quoteattr(w)}><display-name>{escape(names[w])}</display-name></channel>\n")
+                chosen[w] = -1
         need = {g: n for g, n in (fill or {}).items() if g not in chosen}
         if need:
             from . import placeholder
             placeholder.write_channels(out, need)
-        stats["channels"] = len(chosen)
         stats["placeholders"] = len(need)
-        # pass 2: programs
-        for i, p in enumerate(paths):
-            progress(50 + int(48 * i / len(paths)), f"Merging programs from {sources[i][0]}...")
-            n = 0
-            with open_maybe_gz(p) as f:
-                for el in iter_top(f):
-                    if el.tag != "programme":
-                        continue
-                    if chosen.get(el.get("channel")) == i:
-                        out.write(_to_str(el) + "\n")
+        # pass 2: programs. A channel takes its shows from the first guide that has any for it (a guide can list a channel
+        # without carrying its shows; the next guide is then the one to use).
+        served = {}
+        seen_by = [set() for _ in paths]            # per guide: which of your channels it has shows for
+        src_of, got, spooled = {}, collections.defaultdict(set), 0
+        if bridge_from:
+            spool = tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, suffix=".spool",
+                                                dir=os.path.dirname(os.path.abspath(out_path)))
+        try:
+            for i, p in enumerate(paths):
+                progress(50 + int(48 * i / len(paths)), f"Merging programs from {sources[i][0]}...")
+                n = 0
+                with open_maybe_gz(p) as f:
+                    for el in iter_top(f):
+                        if el.tag != "programme":
+                            continue
+                        cid = el.get("channel")
+                        if cid in chosen:
+                            seen_by[i].add(cid)
+                        if cid in chosen and served.setdefault(cid, i) == i:
+                            out.write(_to_str(el) + "\n")
+                            stats["programs"] += 1
+                        targets = bridge_from.get(cid) if spool else None
+                        if targets and spooled < BRIDGE_SPOOL_LIMIT:
+                            for w in targets:           # shows for a channel that carries the same name as one of yours
+                                if w in served or src_of.setdefault((w, cid), i) != i:
+                                    continue
+                                got[w].add(cid)
+                                el.set("channel", w)
+                                line = json.dumps([w, cid, _to_str(el)], ensure_ascii=False) + "\n"
+                                el.set("channel", cid)
+                                spool.write(line)
+                                spooled += len(line)
+                        n += 1
+                        if n % 20000 == 0 and cancelled():
+                            raise Cancelled()
+        except BaseException:
+            if spool:
+                spool.close()
+                try:
+                    os.remove(spool.name)
+                except OSError:
+                    pass
+            raise
+        bridged, pick = [], {}
+        if spool:
+            spool.close()
+            try:
+                # Each channel takes the best-ranked same-named guide channel that has shows.
+                for w, have in got.items():
+                    if w not in served:
+                        pick[w] = next((g for g in cand[w] if g in have), None)
+                with open(spool.name, encoding="utf-8") as f:
+                    for line in f:
+                        w, g, xml = json.loads(line)
+                        if w in served or pick.get(w) != g:   # a real id match (even from a later guide) beats a name match
+                            continue
+                        out.write(xml + "\n")
                         stats["programs"] += 1
-                    n += 1
-                    if n % 20000 == 0 and cancelled():
-                        raise Cancelled()
+                bridged = sorted(w for w, g in pick.items() if g)
+            finally:
+                try:
+                    os.remove(spool.name)
+                except OSError:
+                    pass
+        stats["sources"] = [{"label": sources[i][0], "with_shows": len(seen_by[i]),
+                             "used": sum(1 for g, s in served.items() if s == i)} for i in range(len(paths))]
+        stats["bridged"] = len(bridged)
+        stats["bridge_candidates"] = len(cand)
+        stats["bridge_samples"] = [(names[w], f"{gdisp.get(pick[w], pick[w])} [{pick[w]}]") for w in bridged[:12]]
+        for w in bridged:
+            served[w] = -1
+        stats["channels"] = sum(1 for c, v in chosen.items() if v != -1 or c in served)
+        # Channels some guide listed but none had shows for also get the placeholder entries, when those are on.
+        for g, name in (fill or {}).items():
+            if g in chosen and g not in served:
+                need[g] = name
+        stats["placeholders"] = len(need)
         if need:
+            from . import placeholder
             made = placeholder.write_programs(out, need)
             stats["placeholder_programs"] = made
             stats["programs"] += made

@@ -9,8 +9,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 
-from PySide6.QtCore import QByteArray, QItemSelectionModel, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QKeySequence
+from PySide6.QtCore import QByteArray, QItemSelectionModel, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QDrag, QFont, QFontMetrics, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QInputDialog, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
                                QMessageBox, QProgressDialog, QSplitter, QTabBar, QTableView,
@@ -18,23 +18,166 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QI
 
 from core import epg, settings as cfg
 from core.common import APP_NAME, APP_VERSION, Cancelled
-from core import matcher, placeholder
+from core import epgids as epg_import, logos as logo_import, matcher, placeholder
 from core.casing import DEFAULT_STANDARD
 from core.exporter import export_list, export_playlists
 from core.models import KIND_LABEL, KINDS, Library
 from core.webserver import FileServer, lan_ip
 from core.xtream_server import XtreamServer
 from core.xtream import DEFAULT_UA, XtreamClient, fetch_all, fetch_episodes, xmltv_url
-from .dialogs import (ConnectDialog, ImportFavoritesDialog, ListExportDialog, EpgSourcesDialog, EpisodesDialog, ExportDialog,
-                      CategoryManagerDialog, CopyEditsDialog, DuplicateFinderDialog, MasterListDialog, FindReplaceDialog, HelpDialog, NameManagerDialog, RegexRulesDialog, SortDialog, TermsDialog, ServeDialog, XtreamServerDialog, about_text)
+from .logo_preview import LogoHover
+from .dialogs import (ConnectDialog, ImportFavoritesDialog, ImportEpgIdsDialog, ImportLogosDialog, ListExportDialog, EpgSourcesDialog, EpisodesDialog, ExportDialog,
+                      CategoryManagerDialog, CopyEditsDialog, DuplicateFinderDialog, MasterListDialog, StartupTabsDialog, FindReplaceDialog, HelpDialog, NameManagerDialog, RegexRulesDialog, SortDialog, TermsDialog, ServeDialog, XtreamServerDialog, about_text)
 from . import themes
-from .table_model import COLS, ItemModel
+from .table_model import COLS, MIME, ItemModel
 from .workers import Task
 
 CONFIRM_DELETE_ABOVE = 5000  # category deletes bigger than this ask first; smaller ones just happen (undo covers it)
 EPISODE_WORKERS = 2         # parallel requests when pulling series episodes (be gentle with providers)
 TAB_KINDS = [None, "live", "vod", "series"]
 TAB_NAMES = ["All", "Live", "Movies", "Series"]
+MAX_PROJECT_TABS = 4
+STARTUP_CHOICES = [("Ask me which projects to reopen", "ask"), ("Reopen all of them", "all"),
+                   ("Start with a blank editor", "none")]
+
+
+DROP_BG = QColor(255, 190, 60)       # the category you'd drop on
+DROP_FG = QColor(20, 20, 20)
+DRAG_SHOW = 6            # names shown in the drag picture; the rest become "and N more"
+
+
+class ItemTable(QTableView):
+    """The big table. Dragging rows shows a small, see-through list of their names, off to the side of the
+    pointer, so the category you're dropping on stays visible."""
+
+    def startDrag(self, actions):
+        idx = self.selectionModel().selectedRows(1)
+        if not idx:
+            return
+        md = self.model().mimeData(idx)
+        rows = sorted(i.row() for i in idx)
+        names = [self.model().rows[r].name for r in rows[:DRAG_SHOW]]
+        if len(rows) > DRAG_SHOW:
+            names.append(f"and {len(rows) - DRAG_SHOW:,} more")
+        drag = QDrag(self)
+        drag.setMimeData(md)
+        drag.setPixmap(drag_picture(names, len(rows), self.font(), self.palette()))
+        drag.setHotSpot(QPoint(-16, -12))     # picture sits below and right of the pointer
+        drag.exec(Qt.CopyAction | Qt.MoveAction, Qt.CopyAction)
+
+
+def drag_picture(names, total, font, pal):
+    fm = QFontMetrics(font)
+    bold = QFont(font)
+    bold.setBold(True)
+    head = f"Moving {total:,} item{'s' if total != 1 else ''}"
+    lines = [fm.elidedText(n, Qt.ElideRight, 280) for n in names]
+    w = min(320, max([QFontMetrics(bold).horizontalAdvance(head)] + [fm.horizontalAdvance(t) for t in lines]) + 20)
+    lh = fm.height() + 2
+    h = lh * (len(lines) + 1) + 12
+    pm = QPixmap(w, h)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setOpacity(0.6)                        # see-through, so what's under it still shows
+    bg = QColor(pal.color(pal.ColorRole.Base))
+    p.setBrush(bg)
+    p.setPen(QColor(pal.color(pal.ColorRole.Mid)))
+    p.drawRoundedRect(QRect(0, 0, w - 1, h - 1), 6, 6)
+    p.setPen(pal.color(pal.ColorRole.Text))
+    p.setFont(bold)
+    p.drawText(10, 6 + fm.ascent(), head)
+    p.setFont(font)
+    for i, t in enumerate(lines, 1):
+        p.drawText(10, 6 + i * lh + fm.ascent(), t)
+    p.end()
+    return pm
+
+
+class CategoryList(QListWidget):
+    """The category sidebar. Rows dragged from the table and dropped on a category move into it.
+    The category under the pointer lights up while you drag."""
+    dropped = Signal(list, str)          # [(kind, id)], category name
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(False)
+        self.setDragDropMode(QAbstractItemView.DropOnly)
+        self._hover = None
+
+    def _target(self, e):
+        if not e.mimeData().hasFormat(MIME):
+            return None
+        li = self.itemAt(e.position().toPoint())
+        return li if li is not None and li.data(Qt.UserRole) is not None else None   # not "All categories"
+
+    def _light(self, li):
+        """Light up li (None = nothing). Remembers the row number, not the row itself: the list can be
+        rebuilt while you drag, and a row that's gone must never be touched."""
+        want = (self.row(li), li.data(Qt.UserRole)) if li is not None else None
+        if want == self._hover:
+            return
+        if self._hover is not None:
+            old = self.item(self._hover[0])
+            if old is not None and old.data(Qt.UserRole) == self._hover[1]:
+                self._paint(old, False)
+        self._hover = want
+        if li is not None:
+            self._paint(li, True)
+
+    @staticmethod
+    def _paint(li, on):
+        li.setBackground(DROP_BG if on else QBrush())     # amber, so it doesn't look like the selected category
+        li.setForeground(DROP_FG if on else QBrush())
+        f = li.font()
+        f.setBold(on)
+        li.setFont(f)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasFormat(MIME):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        li = self._target(e)
+        self._light(li)
+        if li is None:
+            e.ignore()
+            return
+        e.setDropAction(Qt.MoveAction)
+        e.accept()
+
+    def dragLeaveEvent(self, e):
+        self._light(None)
+        super().dragLeaveEvent(e)
+
+    def dropEvent(self, e):
+        li = self._target(e)
+        self._light(None)
+        if li is None:
+            e.ignore()
+            return
+        cat = li.data(Qt.UserRole)
+        raw = bytes(e.mimeData().data(MIME)).decode("utf-8")
+        keys = [tuple(line.split("\t", 1)) for line in raw.splitlines() if "\t" in line]
+        e.setDropAction(Qt.CopyAction)   # the table keeps its rows; we change their category ourselves
+        e.accept()
+        self.dropped.emit(keys, cat)
+
+
+class Session:
+    """One project tab: the project plus where you were in it (filters, tab, search)."""
+
+    def __init__(self, lib=None):
+        self.lib = lib if lib is not None else Library()
+        self.epg_index = None
+        self.kind = None
+        self.category = set()
+        self.search = ""
+        self.mode = 0
+        self.src = None
 SHOW_MODES = [
     ("Active items", "active"),
     ("Everything (incl. deleted)", "all"),
@@ -54,11 +197,14 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.cfg = cfg.load()
         self.lib = Library()
+        self.sessions = [Session(self.lib)]
+        self.cur = 0
+        self._xs_lib = None                      # the project the local Xtream server is serving
         self.epg_index = None
         self.server = FileServer()
         self.xs = XtreamServer()
         self._xs_timer = QTimer(self, singleShot=True, interval=1500)
-        self._xs_timer.timeout.connect(lambda: self.xs.update(self.lib))
+        self._xs_timer.timeout.connect(lambda: self._xs_lib is not None and self.xs.update(self._xs_lib))
         self._task = None
         self.kind = None
         self.category = set()
@@ -105,9 +251,26 @@ class MainWindow(QMainWindow):
     # ====================================================================
     def _build_ui(self):
         self.split = split = QSplitter(Qt.Horizontal)
-        self.setCentralWidget(split)
+        central = QWidget()
+        cl = QVBoxLayout(central)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        self.ptabs = QTabBar()                    # one tab per open project (hidden until a second one is open)
+        self.ptabs.setTabsClosable(True)
+        self.ptabs.setMovable(True)
+        self.ptabs.setExpanding(False)
+        self.ptabs.setDocumentMode(True)
+        self.ptabs.addTab("untitled")
+        self.ptabs.setVisible(False)
+        self.ptabs.currentChanged.connect(self._ptab_changed)
+        self.ptabs.tabCloseRequested.connect(self._ptab_close)
+        self.ptabs.tabMoved.connect(self._ptab_moved)
+        cl.addWidget(self.ptabs)
+        cl.addWidget(split, 1)
+        self.setCentralWidget(central)
 
-        self.cats = QListWidget()
+        self.cats = CategoryList()
+        self.cats.dropped.connect(self.move_to_category)
         self.cats.setMinimumWidth(230)
         self.cats.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.cats.itemSelectionChanged.connect(self._cats_selection_changed)
@@ -146,12 +309,16 @@ class MainWindow(QMainWindow):
         row.addWidget(self.mode)
         rl.addLayout(row)
 
-        self.table = QTableView()
+        self.table = ItemTable()
         self.table.setModel(self.model)
+        self.logo_hover = LogoHover(self.table, {4: lambda i: self.model.data(i) or ""})
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         self.table.setSortingEnabled(True)
+        self.table.setDragEnabled(True)               # drag rows onto a category in the sidebar to move them
+        self.table.setDragDropMode(QAbstractItemView.DragOnly)
+        self.table.setDefaultDropAction(Qt.CopyAction)
         self.table.sortByColumn(0, Qt.AscendingOrder)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(24)
@@ -198,9 +365,11 @@ class MainWindow(QMainWindow):
         self.a_export = A("Export playlist...", self.export, "Ctrl+E")
         self.a_list = A("Export list to CSV / TXT...", self.export_list_file, None,
                         "Save a simple list of names and categories (everything, or just the categories you pick).")
-        self.a_conn2 = A("Second login...", self.second_login, None,
+        self.a_conn2 = A("Second login...", lambda: self.second_login(2), None,
                          "Save a second provider account in this project, to run a second local server with it "
                          "(same list, different login).")
+        self.a_conn3 = A("Third login...", lambda: self.second_login(3), None,
+                         "Save a third provider account in this project (a second recording account).")
         self.a_xs = A("Xtream server for IPTV apps...", self.xtream_server, "Ctrl+Shift+X",
                       "Let IPTV apps log into this PC like an Xtream provider and get your edited list.")
         self.a_serve = A("Serve files on home network...", self.serve)
@@ -211,6 +380,12 @@ class MainWindow(QMainWindow):
         self.a_cat = A("Set category...", lambda: self.set_field("category"))
         self.a_epgid = A("Set EPG ID...", lambda: self.set_field("epg_id"))
         self.a_logo = A("Set logo URL...", lambda: self.set_field("logo"))
+        self.a_implogos = A("Import logos from list...", self.import_logos, None,
+                            "Fill in logo addresses from a channel/logo list (the logo_map.csv that grab_logos.py writes) "
+                            "and the address of the folder that serves your logo files.")
+        self.a_impepg = A("Import EPG IDs from list...", self.import_epg_ids, None,
+                          "Fill in EPG IDs from a channel/ID list (like mapped_channels_final.csv). You see a preview "
+                          "and tick what to apply.")
         self.a_find = A("Find && replace...", self.find_replace, "Ctrl+H")
         self.a_del = A("Delete selected", self.delete_selected, QKeySequence.Delete)
         self.a_restore = A("Restore selected", self.restore_selected)
@@ -258,14 +433,24 @@ class MainWindow(QMainWindow):
 
         mb = self.menuBar()
         m = mb.addMenu("&File")
-        for a in (self.a_connect, self.a_conn2, None, self.a_new, self.a_open, self.a_close, self.a_save, self.a_saveas, None,
+        for a in (self.a_connect, self.a_conn2, self.a_conn3, None, self.a_new, self.a_open, self.a_close, self.a_save, self.a_saveas, None,
                   self.a_export, self.a_list, self.a_xs, self.a_serve, None, self.a_quit):
             m.addSeparator() if a is None else m.addAction(a)
             if a is self.a_open:
                 self.recent_menu = m.addMenu("Recent projects")
                 self.recent_menu.aboutToShow.connect(self._fill_recent)
+                sm = m.addMenu("At startup")
+                self.startup_group = QActionGroup(self)
+                self.startup_actions = {}
+                for label, key in STARTUP_CHOICES:
+                    a = QAction(label, self, checkable=True)
+                    a.setChecked(self.cfg.get("tabs_startup", "ask") == key)
+                    a.triggered.connect(lambda _=False, k=key: self.set_startup(k))
+                    self.startup_group.addAction(a)
+                    sm.addAction(a)
+                    self.startup_actions[key] = a
         m = mb.addMenu("&Edit")
-        for a in (self.a_undo, self.a_redo, None, self.a_cat, self.a_catmgr, self.a_names, self.a_dupes, self.a_carry, self.a_master, self.a_rules, self.a_epgid, self.a_logo, self.a_find,
+        for a in (self.a_undo, self.a_redo, None, self.a_cat, self.a_catmgr, self.a_names, self.a_dupes, self.a_carry, self.a_master, self.a_rules, self.a_epgid, self.a_logo, self.a_implogos, self.a_impepg, self.a_find,
                   None, self.a_fav, self.a_impfav, self.a_seen, None, self.a_del, self.a_restore):
             m.addSeparator() if a is None else m.addAction(a)
         mv = m.addMenu("Move")
@@ -338,6 +523,7 @@ class MainWindow(QMainWindow):
         box.setTextFormat(Qt.RichText)
         box.setText(about_text())
         box.exec()
+        box.deleteLater()
 
     # ====================================================================
     # helpers
@@ -424,6 +610,23 @@ class MainWindow(QMainWindow):
         if label:
             name = f"{label} - {name}"
         self.setWindowTitle(f"Xtream Editor - {name}{' *' if self.lib.dirty else ''}")
+        self._update_ptabs()
+
+    def _update_ptabs(self):
+        """Keep the project tab strip in step: names, unsaved stars, which one the server is serving."""
+        self.ptabs.setVisible(len(self.sessions) > 1)
+        for i, s in enumerate(self.sessions):
+            if i >= self.ptabs.count():
+                break
+            lib = s.lib
+            nm = os.path.basename(lib.path) if lib.path else "untitled"
+            lab = lib.connection.get("label")
+            if lab:
+                nm = lab
+            if self.xs.running and lib is self._xs_lib:
+                nm = "\u25B6 " + nm
+            self.ptabs.setTabText(i, nm + (" *" if lib.dirty else ""))
+            self.ptabs.setTabToolTip(i, lib.path or "Not saved yet")
 
     def _update_actions(self):
         u, r = self.lib.undo_stack, self.lib.redo_stack
@@ -442,7 +645,7 @@ class MainWindow(QMainWindow):
     def _after_change(self, msg=None):
         self._update_title()
         self._update_actions()
-        if self.xs.running:                       # keep the live server in step with your edits
+        if self.xs.running and self.lib is self._xs_lib:   # keep the live server in step with your edits
             self._xs_timer.start()
         if msg:
             self.statusBar().showMessage(msg, 6000)
@@ -506,12 +709,96 @@ class MainWindow(QMainWindow):
     def _set_lib(self, lib):
         """Swap in another project, and point any open tool windows at it."""
         self.lib = lib
+        self.sessions[self.cur].lib = lib
         for name in ("_catmgr", "_carry", "_names", "_dupes", "_rules"):
             dlg = getattr(self, name, None)
             if dlg is not None:
                 dlg.lib = lib
                 if hasattr(dlg, "reload"):
                     dlg.reload()
+
+    # ---- project tabs ---------------------------------------------------
+    def _is_blank(self, lib=None):
+        lib = lib or self.lib
+        return not lib.items and not lib.path and not lib.dirty
+
+    def _save_view(self):
+        s = self.sessions[self.cur]
+        s.lib, s.epg_index, s.kind, s.category = self.lib, self.epg_index, self.kind, self.category
+        s.search, s.mode, s.src = self.search.text(), self.mode.currentIndex(), self.src_box.currentData()
+
+    def _show_session(self, i):
+        s = self.sessions[i]
+        self.cur = i
+        self._set_lib(s.lib)
+        self.epg_index, self.kind, self.category = s.epg_index, s.kind, s.category
+        for w, fn in ((self.tabs, lambda: self.tabs.setCurrentIndex(TAB_KINDS.index(s.kind))),
+                      (self.search, lambda: self.search.setText(s.search)),
+                      (self.mode, lambda: self.mode.setCurrentIndex(s.mode))):
+            w.blockSignals(True)
+            fn()
+            w.blockSignals(False)
+        self._sync_sources()
+        self.src_box.blockSignals(True)
+        self.src_box.setCurrentIndex(max(self.src_box.findData(s.src), 0))
+        self.src_box.blockSignals(False)
+        self.refresh()
+        self._update_title()
+        self._update_actions()
+
+    def _ptab_changed(self, i):
+        if i < 0 or i >= len(self.sessions) or i == self.cur:
+            return
+        self._save_view()
+        self._show_session(i)
+
+    def _ptab_moved(self, frm, to):
+        self.sessions.insert(to, self.sessions.pop(frm))
+        self.cur = self.ptabs.currentIndex()
+
+    def _ptab_close(self, i):
+        self.ptabs.setCurrentIndex(i)
+        self.close_project()
+
+    def _open_in_tab(self, lib):
+        """Show a freshly loaded project: in the blank tab if that's all there is, otherwise in a new tab."""
+        if self._is_blank():
+            self._set_lib(lib)
+            self.epg_index = None
+            self.category = set()
+        else:
+            self._save_view()
+            self.sessions.append(Session(lib))
+            self.ptabs.blockSignals(True)
+            self.ptabs.addTab("")
+            self.ptabs.setCurrentIndex(len(self.sessions) - 1)
+            self.ptabs.blockSignals(False)
+            self._show_session(len(self.sessions) - 1)
+            return
+        self.refresh()
+
+    def _tab_room(self):
+        """True if another project can be opened (a blank tab gets reused, so it doesn't count)."""
+        if self._is_blank() or len(self.sessions) < MAX_PROJECT_TABS:
+            return True
+        self.info("Too many projects open", f"You can keep up to {MAX_PROJECT_TABS} projects open at once. "
+                  "Close one first (the x on its tab, or File > Close project), then open the other.")
+        return False
+
+    def _already_open(self, path):
+        key = os.path.normcase(os.path.abspath(path))
+        for i, s in enumerate(self.sessions):
+            if s.lib.path and os.path.normcase(os.path.abspath(s.lib.path)) == key:
+                self.ptabs.setCurrentIndex(i)
+                self.info("Already open", f"{os.path.basename(path)} is already open in another tab, and opening the "
+                          "same project twice would let the two copies overwrite each other's changes.\n\n"
+                          "Close the current one first if you want to open another copy of it.")
+                return True
+        return False
+
+    def set_startup(self, mode):
+        self.cfg["tabs_startup"] = mode
+        cfg.save(self.cfg)
 
     def refresh_sidebar(self):
         pred = self._mode_pred(self.mode.currentData())
@@ -683,8 +970,7 @@ class MainWindow(QMainWindow):
         dlg.activateWindow()
 
     def open_master_file(self, path):
-        if self._maybe_save():
-            self._load_project(path)
+        self._load_project(path)
 
     def _save_carry_ask(self, on):
         self.cfg["carry_ask"] = bool(on)
@@ -852,6 +1138,17 @@ class MainWindow(QMainWindow):
         self._after_change(f"{label}: {n:,} change{'s' if n != 1 else ''}." if n else "Nothing to change.")
         return n
 
+    def move_to_category(self, keys, cat):
+        """Rows dragged onto a sidebar category: put them in it (one undo step)."""
+        items = [self.lib.index[k] for k in keys if k in self.lib.index]
+        changes = [(it, "category", cat) for it in items if it.category != cat]
+        if not changes:
+            self.statusBar().showMessage(f"Already in {cat}.", 4000)
+            return
+        n = self.lib.change(changes, "move to category")
+        self.refresh()
+        self._after_change(f"Moved {n:,} item{'s' if n != 1 else ''} to {cat}.")
+
     def set_field(self, field):
         sel = self._need_selection()
         if not sel:
@@ -929,6 +1226,69 @@ class MainWindow(QMainWindow):
         n = getattr(dlg, "added", 0)
         if n:
             self.statusBar().showMessage(f"Starred {n:,} item(s) from the imported list. Save the project to keep them.", 8000)
+
+    def import_logos(self):
+        if not self.lib.items:
+            self.info("Nothing to fill in", "Fetch or open a list first.")
+            return
+        folder = self.cfg.get("import_dir") or self.cfg.get("export_dir") or os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(self, "Open the logo list (logo_map.csv)", folder,
+                                              "Logo lists (*.csv);;All files (*)")
+        if not path:
+            return
+        try:
+            raw = open(path, "rb").read()
+        except OSError as e:
+            QMessageBox.warning(self, "Couldn't read that file", str(e))
+            return
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("cp1252", errors="replace")
+        rows = logo_import.parse_map(text)
+        if not rows:
+            self.info("Nothing to import", "I didn't find any channels with a logo file in that list. It needs "
+                      "\"channel\" and \"logo_file\" columns, like the logo_map.csv grab_logos.py writes.")
+            return
+        self.cfg["import_dir"] = os.path.dirname(path)
+        cfg.save(self.cfg)
+        dlg = ImportLogosDialog(self, rows, self.lib.items, self.cfg.get("logo_base", ""),
+                                lambda ch: self._apply(ch, "import logos"))
+        dlg.exec()
+        self.cfg["logo_base"] = dlg.base.text().strip()
+        cfg.save(self.cfg)
+        if dlg.applied:
+            self.statusBar().showMessage(f"Set {dlg.applied:,} logo address(es). Save the project to keep them.", 8000)
+
+    def import_epg_ids(self):
+        if not self.lib.items:
+            self.info("Nothing to fill in", "Fetch or open a list first.")
+            return
+        folder = self.cfg.get("import_dir") or self.cfg.get("export_dir") or os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(self, "Open the EPG ID list (mapped_channels_final.csv)", folder,
+                                              "ID lists (*.csv);;All files (*)")
+        if not path:
+            return
+        try:
+            raw = open(path, "rb").read()
+        except OSError as e:
+            QMessageBox.warning(self, "Couldn't read that file", str(e))
+            return
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("cp1252", errors="replace")
+        rows = epg_import.parse_map(text)
+        if not rows:
+            self.info("Nothing to import", "I didn't find any channels with an EPG ID in that list. It needs a "
+                      "channel name column (m3u_name or channel) and an \"epg_id\" column.")
+            return
+        self.cfg["import_dir"] = os.path.dirname(path)
+        cfg.save(self.cfg)
+        dlg = ImportEpgIdsDialog(self, rows, self.lib.items, lambda ch: self._apply(ch, "import EPG IDs"))
+        dlg.exec()
+        if dlg.applied:
+            self.statusBar().showMessage(f"Set {dlg.applied:,} EPG ID(s). Save the project to keep them.", 8000)
 
     def restore_selected(self):
         if self._sidebar_has_focus():
@@ -1073,6 +1433,8 @@ class MainWindow(QMainWindow):
                 bits.append(f"max connections: {ui['max_connections']}")
             msg = (f"Fetched {len(res['items']):,} entries.\n"
                    f"New to this project: {stats['added']:,}   |   No longer on server: {stats['gone']:,}\n")
+            if stats.get("followed"):
+                msg += f"{stats['followed']:,} new ones went into categories you renamed.\n"
             if bits:
                 msg += "\nAccount - " + ", ".join(bits)
             if res["warnings"]:
@@ -1081,16 +1443,25 @@ class MainWindow(QMainWindow):
 
         self.run_task("Fetching from server", job, done)
 
-    def second_login(self):
-        """Save a second provider account in this project (same list, used by a second server with --account 2)."""
+    def second_login(self, account=2):
+        """Save a second (or third) provider account in this project (same list, used by another server with --account N)."""
+        name = "Third" if account == 3 else "Second"
+        attr = "connection3" if account == 3 else "connection2"
         if not self.lib.connection.get("server"):
-            self.info("Second login", "Fetch your list with the first login first (File > Connect), then add the second.")
+            self.info(f"{name} login", f"Fetch your list with the first login first (File > Connect), then add the {name.lower()}.")
             return
+        current = getattr(self.lib, attr)
         dlg = ConnectDialog(
-            self, dict(self.lib.connection2), "Second login", "Save second login",
-            "A second account for the same provider. It's saved in this project and never changes your list: "
-            "a second local server (--account 2) uses it to stream, so each of your players has its own login.")
+            self, dict(current), f"{name} login", f"Save {name.lower()} login",
+            f"A {name.lower()} account for the same provider. It's saved in this project and never changes your list: "
+            f"another local server (--account {account}) uses it to stream, so each of your players has its own login.",
+            removable=f"Remove {name.lower()} login" if current else "")
         if not dlg.exec():
+            return
+        if dlg.removed:
+            setattr(self.lib, attr, {})
+            self.lib.dirty = True
+            self._after_change(f"{name} login removed. Press Ctrl+S to save the project.")
             return
         conn = dlg.values()
 
@@ -1099,25 +1470,43 @@ class MainWindow(QMainWindow):
             return XtreamClient(**conn).authenticate()
 
         def done(info):
-            self.lib.connection2 = conn
+            setattr(self.lib, attr, conn)
             self.lib.dirty = True
-            self._after_change("Second login saved. Press Ctrl+S to save the project.")
+            self._after_change(f"{name} login saved. Press Ctrl+S to save the project.")
             ui = (info or {}).get("user_info", {}) if isinstance(info, dict) else {}
             bits = [f"status: {ui['status']}"] if ui.get("status") else []
             if ui.get("max_connections"):
                 bits.append(f"max connections: {ui['max_connections']}")
-            self.info("Second login saved", "It works." + (" Account - " + ", ".join(bits) if bits else "")
-                      + "\n\nSave the project (Ctrl+S), then start a second server with --account 2.")
+            self.info(f"{name} login saved", "It works." + (" Account - " + ", ".join(bits) if bits else "")
+                      + f"\n\nSave the project (Ctrl+S), then start another server with --account {account}.")
 
-        self.run_task("Checking second login", job, done)
+        self.run_task(f"Checking {name.lower()} login", job, done)
 
     # ====================================================================
     # projects
     # ====================================================================
     def _load_last(self):
-        p = self.cfg.get("last_project")
-        if p and os.path.exists(p):
-            self._load_project(p)
+        """Startup: bring back last time's projects, as the 'At startup' setting says (ask, all, or none)."""
+        mode = self.cfg.get("tabs_startup", "ask")
+        paths = [p for p in self.cfg.get("open_tabs", []) if isinstance(p, str) and os.path.exists(p)]
+        if not paths:
+            p = self.cfg.get("last_project")
+            paths = [p] if p and os.path.exists(p) else []
+        paths = paths[:MAX_PROJECT_TABS]
+        if not paths or mode == "none":
+            return
+        if len(paths) > 1 and mode == "ask":
+            dlg = StartupTabsDialog(self, paths)
+            dlg.exec()
+            if dlg.remember.isChecked() and dlg.choice in ("all", "none"):
+                self.set_startup(dlg.choice)
+            paths = dlg.chosen()
+        self._load_many(paths)
+
+    def _load_many(self, paths):
+        """Open several projects one after another (each load runs in the background)."""
+        if paths:
+            self._load_project(paths[0], then=lambda: self._load_many(paths[1:]))
 
     def _maybe_save(self):
         if not self.lib.dirty or not self.lib.items:
@@ -1131,26 +1520,40 @@ class MainWindow(QMainWindow):
         return True
 
     def new_project(self):
-        if not self._maybe_save():
+        if not self._tab_room():
             return
-        conn = self.lib.connection
-        self._set_lib(Library())
-        self.lib.connection = conn
-        self.epg_index = None
-        self.category = set()
-        self.refresh()
+        lib = Library()
+        lib.connection = dict(self.lib.connection)
+        if self._is_blank():
+            lib.connection = self.lib.connection
+        self._open_in_tab(lib)
         self._after_change("New project. Use File > Connect to fetch.")
 
     def close_project(self):
+        """Close the current project (its tab, if there are several). Asks about unsaved changes first."""
         if not self._maybe_save():
             return
-        if self.xs.running:
+        if self.xs.running and self.lib is self._xs_lib:
             r = QMessageBox.question(self, "Server running", "The local Xtream server is serving this project. "
                                      "Stop it and close the project?")
             if r != QMessageBox.Yes:
                 return
             self.xs.stop()
+            self._xs_lib = None
             self.serve_lbl.setText("")
+        if len(self.sessions) > 1:
+            i = self.cur
+            self.ptabs.blockSignals(True)
+            self.ptabs.removeTab(i)
+            self.ptabs.blockSignals(False)
+            self.sessions.pop(i)
+            new = min(i, len(self.sessions) - 1)
+            self.ptabs.blockSignals(True)
+            self.ptabs.setCurrentIndex(new)
+            self.ptabs.blockSignals(False)
+            self._show_session(new)
+            self._after_change("Project closed.")
+            return
         self._set_lib(Library())
         self.epg_index = None
         self.category = set()
@@ -1193,15 +1596,13 @@ class MainWindow(QMainWindow):
         cfg.save(self.cfg)
 
     def open_recent(self, path):
-        if not self._maybe_save():
-            return
         if not os.path.exists(path):
             self.info("Project not found", f"I can't find {path}\n\nIf it's on a network drive, check that it's online.")
             return
         self._load_project(path)
 
     def open_project(self):
-        if not self._maybe_save():
+        if not self._tab_room():
             return
         start = os.path.dirname(self.cfg.get("last_project") or "") or os.path.expanduser("~")
         path, _ = QFileDialog.getOpenFileName(self, "Open project", start,
@@ -1209,7 +1610,10 @@ class MainWindow(QMainWindow):
         if path:
             self._load_project(path)
 
-    def _load_project(self, path):
+    def _load_project(self, path, then=None):
+        if self._already_open(path) or not self._tab_room():
+            return
+
         def job(progress, cancelled):
             progress(-1, "Reading project...")
             lib = Library()
@@ -1217,14 +1621,13 @@ class MainWindow(QMainWindow):
             return lib
 
         def done(lib):
-            self._set_lib(lib)
-            self.epg_index = None
-            self.category = set()
+            self._open_in_tab(lib)
             self.cfg["last_project"] = path
             cfg.save(self.cfg)
             self._remember_recent(path)
-            self.refresh()
             self._after_change(f"Opened {os.path.basename(path)} ({len(lib.items):,} items).")
+            if then:
+                QTimer.singleShot(0, then)
 
         self.run_task("Opening project", job, done)
 
@@ -1325,6 +1728,7 @@ class MainWindow(QMainWindow):
         box.addButton(QMessageBox.Cancel)
         box.exec()
         clicked = box.clickedButton()
+        box.deleteLater()                     # don't leave hidden message boxes lying around
         if clicked not in (b1, b2):
             return
         idx = self.epg_index
@@ -1350,7 +1754,9 @@ class MainWindow(QMainWindow):
                   "Undo reverts the whole batch).\n\nApply them?")
         q.setDetailedText("First matches:\n" + "\n".join(samples))
         q.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        if q.exec() == QMessageBox.Yes:
+        yes = q.exec() == QMessageBox.Yes
+        q.deleteLater()
+        if yes:
             self._apply(changes, "auto-fill EPG IDs")
 
     # ====================================================================
@@ -1468,12 +1874,15 @@ class MainWindow(QMainWindow):
             "series": sum(1 for i in lib.items if i.kind == "series" and not i.deleted and not i.gone and i.episodes),
         }
         base = f"http://{lan_ip()}:{self.cfg.get('serve_port', 8765)}"
-        dlg = ExportDialog(self, counts, self.cfg, base, can_merge=bool(self._epg_sources()))
+        shown_rows = list(self.model.rows)
+        dlg = ExportDialog(self, counts, self.cfg, base, can_merge=bool(self._epg_sources()),
+                           shown=len(shown_rows), total=len(lib.items))
         if not dlg.exec():
             return
         v = dlg.values()
         self.cfg["export_dir"], self.cfg["export_base"] = v["folder"], v["base"]
         cfg.save(self.cfg)
+        only = {id(i) for i in shown_rows} if v.get("only_shown") else None      # just what is in view
         conn, sources, ua = lib.connection, self._epg_sources(), self._ua()
         no_eps = sum(1 for i in lib.items if i.kind == "series" and not i.deleted and not i.gone and not i.episodes)
 
@@ -1484,9 +1893,9 @@ class MainWindow(QMainWindow):
                 header = xmltv_url(conn)
             elif v["epg_mode"] in ("merge", "provider"):
                 wanted = {i.epg_id for i in lib.items if i.kind == "live" and i.epg_id
-                          and not i.deleted and not i.gone} if "live" in v["kinds"] else set()
+                          and not i.deleted and not i.gone and (only is None or id(i) in only)} if "live" in v["kinds"] else set()
                 fname = "epg.xml.gz" if v["gz"] else "epg.xml"
-                fill = placeholder.fill_entries(lib.items) if v.get("placeholders") else None
+                fill = placeholder.fill_entries([i for i in lib.items if only is None or id(i) in only]) if v.get("placeholders") else None
                 epg_stats = epg.merge_xmltv(sources, wanted, os.path.join(v["folder"], fname), ua,
                                             v["gz"], lambda p, m="": progress(int(p * 0.7), m), cancelled, fill)
                 if v["base_url"]:
@@ -1495,7 +1904,7 @@ class MainWindow(QMainWindow):
             os.makedirs(v["folder"], exist_ok=True)
             stats = export_playlists(lib, v["folder"], v["base"], v["kinds"], v["split"], v["live_ext"],
                                      header, v["prefix"], lambda p, m="": progress(lo + int(p * (100 - lo) / 100), m),
-                                     cancelled, bool(v.get("placeholders")))
+                                     cancelled, bool(v.get("placeholders")), only)
             return stats, epg_stats
 
         def done(res):
@@ -1562,14 +1971,18 @@ class MainWindow(QMainWindow):
                               st["xs_epg"], st["xs_epg_hours"], placeholders=st.get("xs_placeholders", False))
             except OSError as e:
                 return f"{e}\nTry a different port."
+            self._xs_lib = self.lib
             self.cfg.update(st)
             cfg.save(self.cfg)
             self.serve_lbl.setText(f"   Xtream server: {self.xs.base_url()}")
+            self._update_ptabs()
             return None
 
         def stop():
             self.xs.stop()
+            self._xs_lib = None
             self.serve_lbl.setText("")
+            self._update_ptabs()
 
         st = dict(self.cfg)
         if not st.get("xs_pass"):
@@ -1579,9 +1992,17 @@ class MainWindow(QMainWindow):
 
     # ====================================================================
     def closeEvent(self, e):
-        if not self._maybe_save():
-            e.ignore()
-            return
+        self._save_view()
+        keep = self.cur
+        for i in range(len(self.sessions)):        # each project with unsaved changes gets asked about
+            if self.sessions[i].lib.dirty and self.sessions[i].lib.items:
+                self.ptabs.setCurrentIndex(i)
+                if not self._maybe_save():
+                    e.ignore()
+                    return
+        self.cfg["open_tabs"] = [s.lib.path for s in self.sessions if s.lib.path]
+        if self.cfg["open_tabs"]:
+            self.cfg["last_project"] = self.sessions[keep].lib.path or self.cfg["open_tabs"][0]
         self.server.stop()
         self.xs.stop()
         self._remember_layout()
