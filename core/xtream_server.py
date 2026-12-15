@@ -15,6 +15,7 @@ import logging
 import logging.handlers
 import os
 import re
+import sys
 import threading
 import time
 import traceback
@@ -42,7 +43,13 @@ LIST_ACTIONS = {
     "get_series": ("rows", "series"),
 }
 CAT_ID_PARAM = "category_id"
-GUIDE_RETRY_DELAYS = (1800, 7200)      # after a failed guide download: retry in 30 min, then 2 h, then give up until the next cycle
+GUIDE_RETRY_DELAYS = (300, 900, 1800, 7200)   # after a failed guide download: retry in 5 min, 15 min, 30 min, 2 h, then wait for the next cycle
+GUIDE_FRESH_SECONDS = 600              # a guide downloaded in the last 10 minutes is reused (a restart or second server doesn't fetch it again)
+
+
+def _hide_login(text):
+    """Hides the account login that provider web addresses carry, for logs and status messages."""
+    return re.sub(r"(username|password)=[^&\s]*", r"\1=***", str(text))
 FAV_NAME = "\u2605 Favorites"
 FAV_BASE = 1_000_000_000          # a favorite's copy gets id FAV_BASE + real id, so apps never see two items with one id
 
@@ -110,7 +117,11 @@ class Snapshot:
     def __init__(self, lib, placeholders=False, account=1):
         self.placeholders = placeholders
         self.fill = {}                 # {guide id: channel name} for placeholder guide entries (when on)
-        self.conn = dict(lib.connection2 if account == 2 else lib.connection)
+        self.names = {}                # {guide id: channel name} for every live channel that has an id (for name matching)
+        self.conn = dict(lib.login_for(account))
+        # The project's other login. A provider's guide depends on the login (a bigger package has more channels), so a
+        # channel this login's guide lacks is looked for in the other login's guide too.
+        self.alt_conn = dict(lib.connection if account in (2, 3) else lib.connection2)
         self.logins = lib.logins()          # every provider this list draws on (a master list has several)
         self.route = {}                     # master lists: {(kind, id): (login, the provider's own id)}
         self.use_provider_epg = lib.use_provider_epg
@@ -136,6 +147,8 @@ class Snapshot:
                     self.route[(kind, it.id)] = (lib.conn_for(it), it.sid)
                 if kind == "live" and placeholders:
                     self.fill.setdefault(gid, it.name)
+                if kind == "live" and gid:
+                    self.names.setdefault(gid, it.name)
                 m = {"name": it.name, "cid": cid, "logo": it.logo, "epg": gid, "ext": it.ext,
                      "plot": it.plot}
                 if kind == "series":
@@ -184,6 +197,9 @@ class Snapshot:
                     out.append((f"Provider guide {n}", xmltv_url(c)))
             elif self.conn.get("server"):
                 out.append(("Provider guide", xmltv_url(self.conn)))
+                alt = self.alt_conn
+                if alt.get("server") and alt.get("username") and xmltv_url(alt) != xmltv_url(self.conn):
+                    out.append(("Provider guide (other login)", xmltv_url(alt)))
         for u in self.extra_epg:
             out.append((epg.label_for(u), u))
         return out
@@ -268,6 +284,8 @@ class EpgKeeper(threading.Thread):
         self.stop_evt, self.kick_evt = threading.Event(), threading.Event()
         self.status = "waiting"
         self.retries, self.retry_at, self.hold_until = 0, None, 0.0
+        self.last_error, self.last_ok = "", 0.0
+        self.failed_labels = []                       # which sources failed on the last attempt
 
     def kick(self):
         self.kick_evt.set()
@@ -285,7 +303,9 @@ class EpgKeeper(threading.Thread):
     def _sig(self, snap):
         urls = [u for _, u in snap.epg_sources()]
         fill = "\n".join(f"{g}\t{n}" for g, n in sorted(snap.fill.items()))
+        names = "\n".join(f"{g}\t{n}" for g, n in sorted(snap.names.items()))
         return {"ids": zlib.crc32("\n".join(sorted(snap.wanted_epg)).encode()), "sources": urls,
+                "bridge": epg.BRIDGE_VERSION, "names": zlib.crc32(names.encode()),
                 "local": [epg.local_stamp(u) for u in urls], "fill": zlib.crc32(fill.encode()) if fill else 0,
                 "ph": bool(snap.placeholders)}
 
@@ -296,28 +316,67 @@ class EpgKeeper(threading.Thread):
         age = time.time() - meta.get("ts", 0)
         if age > self.hours * 3600:
             return True
+        if meta.get("failed") and age > 300:                # last build was missing a guide that failed to download: try again
+            return True
         sig = self._sig(snap)
+        if meta.get("bridge") != sig["bridge"]:             # the name matching was added or changed: rebuild once
+            return True
         if meta.get("ph", False) != sig["ph"]:              # placeholders switched on or off: rebuild right away
             return True
         if meta.get("local") != sig["local"]:               # a guide file on this PC was replaced/edited
             return True
         return age > 900 and (meta.get("ids") != sig["ids"] or meta.get("sources") != sig["sources"]
-                              or meta.get("fill", 0) != sig["fill"])
+                              or meta.get("fill", 0) != sig["fill"] or meta.get("names") != sig["names"])
 
-    def rebuild(self, snap):
+    def _publish(self, tmp):
+        """Puts the new guide in place. On Windows the swap fails while something has the old file open (an app still
+        downloading it, or antivirus scanning the new one), so it is retried for a while; if the old file stays busy the
+        new guide is saved under a fresh name and served from there."""
+        dest = self.owner.epg_file
+        for attempt in range(10):
+            if not os.path.exists(tmp):
+                # Something else took or removed the new file (antivirus, or another build): nothing is left to publish.
+                self.owner.log("guide: the new guide file disappeared before it could be put in place; it will be built again")
+                raise OSError("the new guide file disappeared")
+            try:
+                os.replace(tmp, dest)
+                return
+            except OSError as e:
+                if attempt == 0:
+                    self.owner.log(f"guide file is busy ({_hide_login(e)}); trying again")
+                if self.stop_evt.wait(min(4, 0.5 * (attempt + 1))):
+                    break
+        base = dest.name[:-len(".xml.gz")].split("-v")[0]
+        alt = dest.with_name(f"{base}-v{int(time.time())}.xml.gz")
+        os.replace(tmp, alt)                          # a new name can't be busy
+        self.owner.epg_file = alt
+        self.owner.log(f"guide file stayed busy; serving the new guide from {alt.name}")
+        for old in dest.parent.glob(f"{base}*.xml.gz"):       # tidy up the older copies that can be removed
+            if old != alt:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+
+    def rebuild(self, snap, force=False):
         sources = snap.epg_sources()
         if not sources and not snap.fill:
             self.status = "no guide sources"
             return
         self.status = "reading guides..."
         usable, failed = [], 0
+        self.failed_labels = []
         for label, url in sources:
             p = epg.source_path(url)
             try:
-                epg.download(url, p, self.owner.ua)
+                if force or not epg.is_fresh(url, GUIDE_FRESH_SECONDS):
+                    epg.download(url, p, self.owner.ua)
             except Exception as e:                              # noqa: BLE001
                 failed += 1
-                self.owner.log(f"guide download failed ({label}): {e}")
+                self.failed_labels.append(label)
+                self.last_error = f"{time.strftime('%H:%M')} {label}: {_hide_login(e)}"
+                have = "; using the last saved copy" if p.exists() else "; no saved copy to fall back on"
+                self.owner.log(f"guide download failed ({label}): {_hide_login(e)}{have}")
             if p.exists():
                 usable.append((label, url))
         if not usable and not snap.fill:
@@ -325,17 +384,53 @@ class EpgKeeper(threading.Thread):
             return failed or 1
         self.status = "merging guides..."
         SERVER_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = str(self.owner.epg_file) + ".tmp"
-        stats = epg.merge_xmltv(usable, snap.wanted_epg, tmp, self.owner.ua, gz=True, fill=snap.fill)
-        os.replace(tmp, self.owner.epg_file)
+        # Its own temporary name each time, so two builds (or a leftover) can never write the same file.
+        tmp = f"{self.owner.epg_file}.{os.getpid()}.{int(time.time())}.tmp"
+        stats = epg.merge_xmltv(usable, snap.wanted_epg, tmp, self.owner.ua, gz=True, fill=snap.fill, names=snap.names)
+        # A guide with far fewer channels than the last good one is almost certainly a smaller or partial download (for
+        # example a login with a smaller package): keep serving the good one instead of replacing it.
+        before = self._meta().get("channels", 0)
+        if not force and before >= 200 and stats["channels"] < before * 0.5 and self.owner.epg_file.exists():
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            self.last_error = (f"{time.strftime('%H:%M')} the new guide had only {stats['channels']:,} channels "
+                               f"(was {before:,}); kept the previous one")
+            self.owner.log(f"guide: {self.last_error}")
+            if stats.get("bridge_candidates"):
+                self.owner.log(f"guide: (not used) matched {stats.get('bridged', 0):,} more channels to shows by name "
+                               f"({stats['bridge_candidates']:,} had a same-named channel in a guide)")
+                for mine, theirs in stats.get("bridge_samples", []):
+                    self.owner.log(f"guide: by name: '{mine}' -> '{theirs}'")
+            self.owner.log("guide: to use the new guide anyway, press 'rebuild guide' by hand")
+            for src in stats.get("sources", []):         # which source came up short
+                self.owner.log(f"guide source '{src['label']}' (not used): shows for {src['with_shows']:,} of your channels")
+            for label, url in usable:
+                try:
+                    self.owner.log(f"guide file '{label}': {epg.source_path(url).stat().st_size / 1048576:,.1f} MB saved")
+                except OSError:
+                    pass
+            self.status = f"guide ready: {before:,} channels (kept the previous one; the new download had {stats['channels']:,})"
+            return failed or 1
+        self._publish(tmp)
         meta = self._sig(snap)
-        meta.update(ts=time.time(), **stats)
+        meta.update(ts=time.time(), failed=failed, file=self.owner.epg_file.name, **stats)
         self.owner.epg_meta.write_text(json.dumps(meta))
         self.owner.local_epg = LocalEpg(str(self.owner.epg_file))
         extra = f", plus {stats['placeholders']:,} placeholders" if stats.get("placeholders") else ""
         self.status = (f"guide ready: {stats['channels']:,} channels{extra}, {stats['programs']:,} programs "
                        f"(updated {time.strftime('%H:%M')})")
+        self.last_ok = time.time()
         self.owner.log(self.status)
+        if stats.get("bridge_candidates"):
+            self.owner.log(f"guide: matched {stats.get('bridged', 0):,} more channels to shows by name "
+                           f"({stats['bridge_candidates']:,} had a same-named channel in a guide)")
+            for mine, theirs in stats.get("bridge_samples", []):
+                self.owner.log(f"guide: by name: '{mine}' -> '{theirs}'")
+        for src in stats.get("sources", []):
+            self.owner.log(f"guide source '{src['label']}': shows for {src['with_shows']:,} of your channels, "
+                           f"{src['used']:,} of them used")
         return failed
 
     @staticmethod
@@ -352,12 +447,17 @@ class EpgKeeper(threading.Thread):
             delay = GUIDE_RETRY_DELAYS[self.retries]
             self.retries += 1
             self.retry_at = self.hold_until = now + delay
-            self.owner.log(f"guide: {failed} source(s) couldn't be downloaded; trying again in {self._human(delay)} "
+            if self.failed_labels:
+                what = "couldn't download " + ", ".join(f"'{n}'" for n in self.failed_labels)
+            else:       # nothing failed to download: the new guide was turned down (see the line just before this)
+                what = f"didn't use the new guide ({self.last_error or 'reason not recorded'})"
+            self.owner.log(f"guide: {what}; trying again in {self._human(delay)} "
                            f"(retry {self.retries} of {len(GUIDE_RETRY_DELAYS)})")
         else:
             self.retries, self.retry_at = 0, None
             self.hold_until = now + self.hours * 3600
-            self.owner.log(f"guide: still can't download everything; giving up for now and trying again at the "
+            which = ", ".join(f"'{n}'" for n in self.failed_labels)
+            self.owner.log(f"guide: still can't download {which or 'everything'}; giving up for now and trying again at the "
                            f"next regular refresh (in about {self._human(self.hours * 3600)})")
 
     def run(self):
@@ -370,13 +470,14 @@ class EpgKeeper(threading.Thread):
                 if snap and (force or retrying or (now >= self.hold_until and self._due(snap, False))):
                     if force:
                         self.retries, self.retry_at, self.hold_until = 0, None, 0.0
-                    self._after_attempt(self.rebuild(snap))
+                    self._after_attempt(self.rebuild(snap, force))
                 elif snap and self.status == "waiting":
                     m = self._meta()
                     self.status = f"guide ready ({m.get('channels', 0):,} channels)"
             except Exception as e:                              # noqa: BLE001
-                self.status = f"failed: {e}"
-                self.owner.log(f"guide rebuild failed: {e}")
+                self.status = f"failed: {_hide_login(e)}"
+                self.last_error = f"{time.strftime('%H:%M')} {_hide_login(e)}"
+                self.owner.log(f"guide rebuild failed: {_hide_login(e)}")
                 self._after_attempt(1)
             wait = 900
             if self.retry_at:
@@ -403,7 +504,12 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def log_request(self, code="-", size="-"):
-        self.srv.log(f"{self.client_address[0]}  {self.command} {_mask(self.path)}  ->  {code}")
+        path = getattr(self, "path", None)
+        if path is None:                                    # not a web request at all (junk or a wrong protocol): no line
+            return
+        if path.startswith("/_admin/status"):               # the launcher asks every few seconds; not worth a log line
+            return
+        self.srv.log(f"{self.client_address[0]}  {getattr(self, 'command', '?')} {_mask(path)}  ->  {code}")
 
     @property
     def srv(self):
@@ -440,7 +546,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             self._route()
-        except (BrokenPipeError, ConnectionResetError):
+        except (ConnectionError, TimeoutError):                  # the other end hung up: nothing to report
             pass
         except Exception as e:                                  # noqa: BLE001
             self.srv.log(f"ERROR {self.path}: {e}")
@@ -486,6 +592,15 @@ class _Handler(BaseHTTPRequestHandler):
             if not srv.auth(q.get("username"), q.get("password")):
                 return self._send(403, b"forbidden", "text/plain")
             return self._m3u()
+        if path.startswith("/_admin/"):                 # for a launcher on this same PC only
+            if self.client_address[0] not in ("127.0.0.1", "::1"):
+                return self._send(403, b"forbidden", "text/plain")
+            if path == "/_admin/status":
+                return self._json(srv.admin_status())
+            if path == "/_admin/rebuild-guide":
+                srv.rebuild_guide()
+                return self._json({"ok": True, "guide": srv.epg_status()})
+            return self._send(404, b"not found", "text/plain")
         if path in ("/", "/index.html"):
             c = srv.snap.counts()
             return self._send(200, (f"Xtream Editor local server is running. Live {c['live']:,}, "
@@ -596,6 +711,12 @@ class _HTTPD(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
+    def handle_error(self, request, client_address):
+        """A client that hangs up or sends something that isn't HTTP is normal on a home network, not worth a traceback."""
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError, ValueError)):
+            return
+        super().handle_error(request, client_address)
+
 
 # ======================================================================
 # The server object the app and the CLI use
@@ -626,13 +747,15 @@ class XtreamServer:
     def start(self, lib, port, user, password, stream_mode="redirect", epg_mode="merged",
               epg_hours=12, host="0.0.0.0", placeholders=False, account=1):
         self.stop()
-        self.account = 2 if account == 2 else 1
-        login = lib.connection2 if self.account == 2 else lib.connection
+        self.account = account if account in (2, 3) else 1
+        login = lib.login_for(self.account)
         if lib.is_master:
             login = (lib.logins() or [{}])[0]
         if not login.get("server"):
             raise ValueError("No second login in this project yet. Add it in the editor (File > Second login)."
                              if self.account == 2 else
+                             "No third login in this project yet. Add it in the editor (File > Third login)."
+                             if self.account == 3 else
                              "No provider login in this project yet. Fetch from the server first.")
         self.user, self.password = user, password
         self.stream_mode, self.epg_mode = stream_mode, epg_mode
@@ -645,6 +768,12 @@ class XtreamServer:
         self.port = self.httpd.server_address[1]
         self.epg_file = SERVER_DIR / f"epg-{self.port}.xml.gz"
         self.epg_meta = SERVER_DIR / f"epg-{self.port}.meta.json"
+        try:                                           # a guide that had to be saved under another name last time
+            saved = json.loads(self.epg_meta.read_text()).get("file")
+            if saved and (SERVER_DIR / saved).exists():
+                self.epg_file = SERVER_DIR / saved
+        except (OSError, ValueError):
+            pass
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         self.local_epg = LocalEpg(str(self.epg_file)) if epg_mode == "merged" else None
@@ -716,6 +845,14 @@ class XtreamServer:
         if self.epg_mode == "none":
             return "no guide"
         return self.keeper.status if self.keeper else "off"
+
+    def admin_status(self):
+        """What the launcher's status window shows (no logins in here)."""
+        k, c = self.keeper, self.snap.counts()
+        return {"port": self.port, "account": self.account, "mode": self.stream_mode, "epg_mode": self.epg_mode,
+                "guide": self.epg_status(), "guide_error": getattr(k, "last_error", "") if k else "",
+                "guide_ok_at": getattr(k, "last_ok", 0) if k else 0,
+                "live": c["live"], "vod": c["vod"], "series": c["series"], "recent": list(self.lines)[-5:]}
 
     def account_info(self, host):
         name, _, port = host.partition(":")

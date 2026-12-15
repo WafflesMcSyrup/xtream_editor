@@ -10,7 +10,7 @@ _FILE = APP_DIR / "settings.json"
 DEFAULTS = {
     "server": "", "username": "", "password": "", "ua": DEFAULT_UA,
     "last_project": "", "export_dir": "", "export_base": "playlist",
-    "serve_port": 8765,
+    "serve_port": 8765, "logo_base": "",
     # local Xtream server
     "xs_port": 8090, "xs_user": "local", "xs_pass": "", "xs_mode": "redirect",
     "xs_epg": "merged", "xs_epg_hours": 12, "xs_placeholders": False,

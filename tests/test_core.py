@@ -14,7 +14,7 @@ sys.path.insert(0, ROOT)
 
 from core import epg                                      # noqa: E402
 from core.exporter import export_list, export_playlists                # noqa: E402
-from core.models import Library                           # noqa: E402
+from core.models import Item, Library                           # noqa: E402
 from core.xtream import (XtreamClient, XtreamError, fetch_all,  # noqa: E402
                          fetch_episodes, parse_link, stream_url, xmltv_url)
 
@@ -151,6 +151,13 @@ def main():
         check(len(st2["files"]) == 2 and any(".m3u8" in l for l in open(st2["files"][0]).read().splitlines()),
               "split export + m3u8 extension")
         check(stream_url(conn, "vod", "5", "mkv").endswith("/movie/demo/demo/5.mkv"), "vod url shape")
+        # export only the items in view (e.g. a Favorites filter)
+        favs = [i for i in lib.ordered("live") if not i.deleted and not i.gone][:4]
+        st3 = export_playlists(lib, out, "view", ["live", "vod", "series"], only={id(i) for i in favs})
+        t3 = open(os.path.join(out, "view.m3u"), encoding="utf-8").read()
+        check(st3["live"] == 4 and st3["vod"] == 0 and t3.count("#EXTINF") == 4 and favs[0].name in t3,
+              "export of just the items in view writes only those")
+        check(export_playlists(lib, out, "none", ["live"], only=set())["live"] == 0, "empty view exports nothing")
 
         # --- plain list export (CSV / TXT)
         import csv
@@ -558,6 +565,66 @@ def main():
         check(mt == [1] and set(ch) == {("live", "1")}, f"'only in category' limits a rule to that category ({mt})")
         ch, mt, er = RR.plan(its, [local, dict(only, only_cat="US Local")])
         check(mt == [2, 2], f"a later rule sees the category an earlier rule moved items into ({mt})")
+        # ---- logo import
+        from core import logos as LG
+        rows = LG.parse_map("\ufeffchannel,logo_file,source,result\nA&E,A&E.png,x,saved\nHGTV West,HGTV West.png,x,saved\n"
+                            "Obscure,,,no match\nA&E,A&E.png,x,exists\nTCM,TCM.png,x,saved\nNothing Like It,Zzz.png,x,saved\n")
+        check(rows == [("A&E", "A&E.png"), ("HGTV West", "HGTV West.png"), ("TCM", "TCM.png"), ("Nothing Like It", "Zzz.png")],
+              f"logo list: BOM ok, blank logo and repeated rows skipped ({rows})")
+        check(LG.logo_url("http://h:9090/", "A&E.png") == "http://h:9090/A%26E.png" and
+              LG.logo_url("http://h:9090", "HGTV West.png") == "http://h:9090/HGTV%20West.png" and LG.logo_url("", "x.png") == "",
+              "logo addresses: slash handled, spaces and & made safe, empty base gives nothing")
+        lg_items = [Item("live", "1", "US | A&E HD", "A"), Item("live", "2", "HGTV West HD", "A"), Item("live", "3", "HGTV HD", "A"),
+                    Item("live", "4", "TCM HD", "A", logo="http://h:9090/TCM.png"), Item("vod", "5", "A&E Movie", "B"),
+                    Item("live", "6", "Gone Channel", "A")]
+        lg_items[5].deleted = True
+        pl = LG.plan(rows + [("Gone Channel", "g.png")], lg_items, "http://h:9090/")
+        by = {p["channel"]: p for p in pl}
+        check(by["A&E"]["item"].id == "1" and by["A&E"]["status"] == "Exact", "logo plan: name matches ignoring country prefix and HD")
+        check(by["HGTV West"]["item"].id == "2", "logo plan: West is not confused with the plain channel")
+        check(by["TCM"]["status"] == "Already set", "logo plan: a channel that already has that address is marked")
+        check(by["Nothing Like It"]["item"] is None and by["Gone Channel"]["item"] is None,
+              "logo plan: no match for unknown, deleted, or non-live channels")
+        # ---- EPG ID import
+        from core import epgids as EI
+        er = EI.parse_map("\ufeffm3u_name,epg_id,note\nA&E,AE.HD.us2,x\nHGTV West,,blank\nTCM,TCM.HD.us2,x\nA&E,AE.HD.us2,dup\n"
+                          "Nothing Like It,Zzz.us2,x\nGone Channel,G.us2,x\nHGTV,Home.HD.us2,x\nHGTV,Other.us2,x\n")
+        check(er == [("A&E", "AE.HD.us2"), ("TCM", "TCM.HD.us2"), ("Nothing Like It", "Zzz.us2"), ("Gone Channel", "G.us2"),
+                     ("HGTV", "Home.HD.us2"), ("HGTV", "Other.us2")], f"EPG list: BOM ok, blank IDs and repeats skipped ({er})")
+        ei_items = [Item("live", "1", "US | A&E HD", "A", epg_id="aande.us"), Item("live", "3", "HGTV HD", "A", epg_id="hgtv.us"),
+                    Item("live", "4", "TCM HD", "A", epg_id="TCM.HD.us2"), Item("vod", "5", "A&E Movie", "B"),
+                    Item("live", "6", "Gone Channel", "A"), Item("live", "7", "Other One", "A", epg_id="Old.us2")]
+        ei_items[4].deleted = True
+        ep = EI.plan(er + [("Other One", "New.us2")], ei_items)
+        eby = {}
+        for p_ in ep:
+            eby.setdefault(p_["channel"], []).append(p_)
+        check(eby["A&E"][0]["item"].id == "1" and eby["A&E"][0]["status"] == "Exact", "EPG plan: name match, provider ID gets replaced")
+        check(eby["TCM"][0]["status"] == "Already set", "EPG plan: same ID marked already set")
+        check(eby["Other One"][0]["status"] == "Has good ID", "EPG plan: a different good guide ID is left unticked")
+        check([x["status"] for x in eby["HGTV"]] == ["Exact", "Conflict"], "EPG plan: two IDs for one channel, first wins")
+        check(eby["Nothing Like It"][0]["item"] is None and eby["Gone Channel"][0]["item"] is None,
+              "EPG plan: no match for unknown or deleted channels")
+        # --- new arrivals follow categories you renamed (matched by the provider's category id)
+        f = Library()
+        f.merge_server([Item("vod", str(i), f"Movie {i}", "MOVIES 2024", "7") for i in range(5)]
+                       + [Item("vod", "50", "Doc", "DOCS", "8"), Item("vod", "51", "Doc 2", "DOCS", "8")]
+                       + [Item("vod", "60", "Kid", "KIDS", "9")])
+        f.change([(it, "category", "Movies 2024") for it in f.items if it.category_id == "7"], "rename")
+        f.change([(f.index[("vod", "50")], "category", "Favorites")], "move one")
+        fresh = [Item(it.kind, it.id, it.name, {"7": "MOVIES 2024", "8": "DOCS", "9": "KIDS"}[it.category_id],
+                      it.category_id) for it in f.items]
+        new = [Item("vod", "100", "New Movie", "MOVIES 2024", "7"), Item("vod", "101", "New Doc", "DOCS", "8"),
+               Item("vod", "102", "New Kid", "KIDS", "9")]
+        info = f.merge_server(fresh + new)
+        check(f.index[("vod", "100")].category == "Movies 2024" and "category" in f.index[("vod", "100")].edits,
+              "a new movie goes into the category you renamed")
+        check(f.index[("vod", "101")].category == "DOCS", "moving one item out on its own doesn't send new ones after it")
+        check(f.index[("vod", "102")].category == "KIDS", "categories you never touched keep the provider's name")
+        check(info["followed"] == 1 and f.index[("vod", "3")].category == "Movies 2024",
+              "the fetch counts it, and the old items keep your name")
+        f.merge_server(fresh + new + [Item("vod", "103", "Another", "MOVIES 2024", "7")])
+        check(f.index[("vod", "103")].category == "Movies 2024", "still follows with an unmoved one in the old name")
     finally:
         srv.terminate()
     print("\nFAILED: %d" % check.failed if check.failed else "\nALL PASSED")

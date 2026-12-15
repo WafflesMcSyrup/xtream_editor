@@ -115,6 +115,7 @@ class Library:
         self.index = {}
         self.connection = {}
         self.connection2 = {}        # optional second provider login (same list, second account)
+        self.connection3 = {}        # optional third provider login (a second recording account)
         self.sources = []            # master lists: [{"label": ..., "conn": {...}}], one per provider the channels come from
         self.epg_sources = []        # extra XMLTV URLs (one string each)
         self.use_provider_epg = True
@@ -262,11 +263,17 @@ class Library:
         for it in self.items:
             if it.num > next_num[it.kind]:
                 next_num[it.kind] = it.num
-        added = 0
+        added = followed = 0
         newcomers = []
+        follow = self._renamed_categories()
         for f in fresh_map.values():          # dict keeps server order
             next_num[f.kind] += 1
             f.num = next_num[f.kind]
+            to = follow.get((f.kind, f.category_id)) if f.category_id else None
+            if to and to != f.category:       # the provider's category was renamed here: new arrivals go there too
+                f.category = to
+                f.edits.add("category")
+                followed += 1
             self.items.append(f)
             self.index[f.key] = f
             newcomers.append(f)
@@ -279,15 +286,41 @@ class Library:
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.dirty = True
-        return {"added": added, "gone": newly_gone, "total": len(self.items)}
+        return {"added": added, "gone": newly_gone, "total": len(self.items), "followed": followed}
+
+    def _renamed_categories(self):
+        """{(kind, provider category id): your category} for provider categories you renamed or merged.
+        Counts when most of the items from that provider category are in one category you set by hand
+        (moving a few items out on their own doesn't count; a few new ones you haven't moved yet don't block it)."""
+        groups = {}
+        for it in self.items:
+            if it.category_id and not it.gone:
+                groups.setdefault((it.kind, it.category_id), []).append(it)
+        out = {}
+        for key, items in groups.items():
+            counts = {}
+            for it in items:
+                if "category" in it.edits:
+                    counts[it.category] = counts.get(it.category, 0) + 1
+            if not counts:
+                continue
+            cat, n = max(counts.items(), key=lambda kv: kv[1])
+            if n * 2 > len(items):
+                out[key] = cat
+        return out
 
     # ---- project files -----------------------------------------------
+    def login_for(self, account):
+        """The provider login for server account 1, 2 or 3."""
+        return {2: self.connection2, 3: self.connection3}.get(account, self.connection)
+
     def save(self, path):
         data = {
             "version": PROJECT_VERSION,
             "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
             "connection": self.connection,
             "connection2": self.connection2,
+            "connection3": self.connection3,
             "sources": self.sources,
             "epg_sources": self.epg_sources,
             "use_provider_epg": self.use_provider_epg,
@@ -309,6 +342,7 @@ class Library:
         self.clear()
         self.connection = data.get("connection", {})
         self.connection2 = data.get("connection2", {})
+        self.connection3 = data.get("connection3", {})
         self.sources = data.get("sources", [])
         self.epg_sources = data.get("epg_sources", [])
         self.use_provider_epg = data.get("use_provider_epg", True)
